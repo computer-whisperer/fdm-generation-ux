@@ -511,8 +511,8 @@ impl App {
                 if self.mouse_down {
                     if let Some(prev) = self.last_cursor_pos {
                         let delta = pos - prev;
-                        self.camera.yaw -= delta.x * 0.005;
-                        self.camera.pitch = (self.camera.pitch - delta.y * 0.005).clamp(-1.54, 1.54);
+                        self.camera.yaw += delta.x * 0.002;
+                        self.camera.pitch = (self.camera.pitch - delta.y * 0.002).clamp(-1.54, 1.54);
                     }
                 }
                 self.last_cursor_pos = Some(pos);
@@ -551,6 +551,93 @@ impl App {
             ui.add(egui::Slider::new(&mut self.camera.yaw, -std::f32::consts::PI..=std::f32::consts::PI).text("yaw"));
             ui.add(egui::Slider::new(&mut self.camera.pitch, -1.54..=1.54).text("pitch"));
         });
+
+        // Overlay: axis compass in the bottom-left corner
+        self.draw_axis_compass();
+    }
+
+    fn draw_axis_compass(&self) {
+        // Painter on the foreground layer so it appears above other widgets
+        let painter = self
+            .egui_ctx
+            .layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("axis_compass")));
+
+        let screen = self.egui_ctx.screen_rect();
+        let margin = 10.0f32;
+        let size = 80.0f32; // box size for the compass
+        let radius = 26.0f32; // arrow length
+
+        // Center position in pixels (bottom-left corner area)
+        let center = egui::pos2(screen.left() + margin + 0.5 * size, screen.bottom() - margin - 0.5 * size);
+
+        // Background circle for readability
+        let bg_color = egui::Color32::from_rgba_unmultiplied(0, 0, 0, 64);
+        painter.circle_filled(center, 0.6 * size, bg_color);
+
+        // Compute camera basis from yaw/pitch (match the 3D camera exactly)
+        let forward = Vec3::new(
+            self.camera.yaw.cos() * self.camera.pitch.cos(),
+            self.camera.pitch.sin(),
+            self.camera.yaw.sin() * self.camera.pitch.cos(),
+        )
+        .normalize();
+
+        // Derive a right-handed basis consistent with look_at_rh (R = F x Up)
+        let mut right = forward.cross(Vec3::Y);
+        if right.length() < 1e-4 {
+            // Fallback if forward ~ parallel to Y
+            right = forward.cross(Vec3::Z);
+        }
+        right = right.normalize();
+        let up = right.cross(forward).normalize();
+
+        // Helper to draw a single axis given its world direction and style
+        let mut draw_axis = |w: Vec3, color: egui::Color32, label: &str| {
+            // Components of the world axis in the camera basis
+            let x_cam = w.dot(right);
+            let y_cam = w.dot(up);
+            let z_cam = w.dot(forward);
+
+            // Toward camera if axis points roughly opposite to camera forward
+            let toward = w.dot(-forward) > 0.0;
+
+            // 2D vector in screen space (y down in egui)
+            let v2 = egui::Vec2::new(x_cam, -y_cam);
+            let len = v2.length();
+
+            // Scale line length by the true projected magnitude (no normalization),
+            // so it shrinks when the axis points toward the camera.
+            let tip = center + if len > 1e-6 { v2 * radius } else { egui::Vec2::new(radius, 0.0) };
+            let base = center;
+
+            // Visual cues: thicker and more opaque when pointing toward camera
+            let thickness = if toward { 3.0 } else { 2.0 };
+            let alpha = if toward { 255 } else { 170 };
+            let color = egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha);
+
+            painter.line_segment([base, tip], egui::Stroke::new(thickness, color));
+
+            // Arrowhead orientation needs a unit direction; compute safely
+            let dir2 = if len > 1e-6 { v2 / len } else { egui::Vec2::new(1.0, 0.0) };
+            let ortho = egui::Vec2::new(-dir2.y, dir2.x);
+            let ah = 6.0;
+            painter.line_segment([tip, tip - dir2 * ah + ortho * (0.6 * ah)], egui::Stroke::new(thickness, color));
+            painter.line_segment([tip, tip - dir2 * ah - ortho * (0.6 * ah)], egui::Stroke::new(thickness, color));
+
+            // Label near the tip, offset along the arrow direction
+            painter.text(
+                tip + dir2 * 6.0,
+                egui::Align2::LEFT_CENTER,
+                label,
+                egui::FontId::proportional(11.0),
+                color,
+            );
+            let _ = z_cam; // keep for potential future styling based on depth
+        };
+
+        draw_axis(Vec3::X, egui::Color32::from_rgb(220, 64, 64), "X");
+        draw_axis(Vec3::Y, egui::Color32::from_rgb(64, 200, 64), "Y");
+        draw_axis(Vec3::Z, egui::Color32::from_rgb(64, 128, 240), "Z");
     }
 
     fn frame(&mut self, start_time: Instant) -> Result<()> {
