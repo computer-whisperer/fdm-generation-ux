@@ -1,0 +1,5 @@
+# Minimal Trunk config. Trunk works fine without this file, but having it allows
+# future customization (public URL, release profile tweaks, etc.).
+
+[build]
+# Keep defaults; Trunk will pick up index.html and build the crate referenced there.

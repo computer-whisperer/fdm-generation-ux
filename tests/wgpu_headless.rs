@@ -1,0 +1,145 @@
+use std::borrow::Cow;
+
+// Use the library exports for data-only pieces
+use gcode_mesh::{Camera, Spline, SHADER_WGSL};
+
+#[test]
+fn shader_compiles_headless_and_pipeline_links() {
+    // Create instance/adapter/device without a surface
+    let (device, _queue) = pollster::block_on(async {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::default());
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+            })
+            .await
+            .expect("No adapter available");
+
+        adapter
+            .request_device(
+                &wgpu::DeviceDescriptor {
+                    required_features: wgpu::Features::empty(),
+                    required_limits: wgpu::Limits::default(),
+                    label: Some("test_device"),
+                },
+                None,
+            )
+            .await
+            .expect("request_device failed")
+    });
+
+    // Create shader module
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("test_shader"),
+        source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(SHADER_WGSL)),
+    });
+
+    // Bind group layout for Camera uniform
+    let camera_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("camera_bgl"),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }],
+    });
+
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("pipeline_layout"),
+        bind_group_layouts: &[&camera_bgl],
+        push_constant_ranges: &[],
+    });
+
+    // Vertex buffer layouts matching the shader interface
+    const QUAD_VERTEX_STRIDE: u64 = 8; // vec2<f32>
+    const INSTANCE_STRIDE: u64 = 32; // vec3 + f32 + vec3 + f32 (std140-like packed as in our struct)
+
+    let vertex_buffers = [
+        wgpu::VertexBufferLayout {
+            array_stride: QUAD_VERTEX_STRIDE,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![0 => Float32x2],
+        },
+        wgpu::VertexBufferLayout {
+            array_stride: INSTANCE_STRIDE,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &wgpu::vertex_attr_array![1 => Float32x3, 2 => Float32, 3 => Float32x3],
+        },
+    ];
+
+    // Create a minimal render pipeline; color target can be any valid format
+    let color_format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let _pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("test_pipeline"),
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: "vs_main",
+            buffers: &vertex_buffers,
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: "fs_main",
+            targets: &[Some(wgpu::ColorTargetState {
+                format: color_format,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview: None,
+    });
+}
+
+#[test]
+fn spline_circle_properties() {
+    let center = glam::Vec3::ZERO;
+    let normal = glam::Vec3::Y;
+    let radius = 2.0;
+    let segments = 64;
+    let tube_radius = 0.1;
+    let s = Spline::circle(center, normal, radius, segments, tube_radius);
+    assert_eq!(s.points.len(), segments);
+    assert!((s.radius - tube_radius).abs() < 1e-6);
+
+    // Check points lie on plane with given normal and are near the expected radius
+    let tangent = glam::Vec3::X; // arbitrary reference in plane
+    for p in &s.points {
+        // Dot with normal should be ~0 offset from center
+        let v = *p - center;
+        assert!(v.dot(normal).abs() < 1e-3);
+        let r = (v.length());
+        assert!((r - radius).abs() < 1e-2, "radius mismatch: {} vs {}", r, radius);
+    }
+}
+
+#[test]
+fn camera_matrices_are_finite() {
+    let cam = Camera {
+        target: glam::Vec3::ZERO,
+        distance: 3.0,
+        yaw: 0.6,
+        pitch: 0.4,
+        aspect: 16.0 / 9.0,
+        fov_y: 45f32.to_radians(),
+        znear: 0.01,
+        zfar: 100.0,
+    };
+    let view = cam.view_matrix();
+    let proj = cam.proj_matrix();
+    let vp = cam.view_proj();
+    for m in [view, proj, vp] {
+        for f in m.to_cols_array() { assert!(f.is_finite()); }
+    }
+}
