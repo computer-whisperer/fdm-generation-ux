@@ -98,6 +98,103 @@ impl Spline {
     }
 }
 
+// ----- FDM-style layered path data -----
+
+#[derive(Clone, Debug)]
+pub struct Polyline {
+    pub points: Vec<Vec3>,
+    pub radius: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct FDMLayer {
+    pub z: f32,
+    pub polylines: Vec<Polyline>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct FDMPath {
+    pub layers: Vec<FDMLayer>,
+}
+
+impl FDMPath {
+    pub fn generate_splines(&self) -> Vec<Spline> {
+        let mut out = Vec::new();
+        for layer in &self.layers {
+            for pl in &layer.polylines {
+                out.push(Spline { points: pl.points.clone(), radius: pl.radius });
+            }
+        }
+        out
+    }
+
+    /// Build a simple hollow cube demo:
+    /// - Bottom layer: dense parallel lines (solid infill)
+    /// - Inner layers: single square perimeters (hollow walls)
+    /// - Top layer: dense parallel lines (solid infill, orthogonal direction)
+    pub fn generate_cube() -> Self {
+        // Cube parameters (world units)
+        let side: f32 = 1.0;
+        let half: f32 = 0.5 * side;
+        let min_xy = -half;
+        let max_xy = half;
+
+        let layer_height: f32 = 0.05;
+        let total_height: f32 = side;
+        let num_layers: usize = (total_height / layer_height).round().max(2.0) as usize;
+
+        // Rendered tube radius for toolpath lines
+        let line_radius: f32 = 0.006;
+        // Infill spacing (slightly overlapping vs. visual thickness)
+        let spacing: f32 = 2.5 * line_radius;
+        let edge_margin: f32 = 1.5 * line_radius; // keep a tiny margin from the outer boundary
+
+        let mut layers = Vec::with_capacity(num_layers);
+
+        // Bottom layer: solid infill with lines along Y (sweeping X)
+        let z0 = 0.0f32;
+        let mut bottom = FDMLayer { z: z0, polylines: Vec::new() };
+        let mut x = min_xy + edge_margin;
+        while x <= max_xy - edge_margin + 1e-6 {
+            bottom.polylines.push(Polyline {
+                points: vec![Vec3::new(x, min_xy + edge_margin, z0), Vec3::new(x, max_xy - edge_margin, z0)],
+                radius: line_radius,
+            });
+            x += spacing;
+        }
+        layers.push(bottom);
+
+        // Inner layers: square perimeters (one loop per layer)
+        for li in 1..(num_layers.saturating_sub(1)) {
+            let z = li as f32 * layer_height;
+            let mut layer = FDMLayer { z, polylines: Vec::new() };
+
+            let v0 = Vec3::new(min_xy, min_xy, z);
+            let v1 = Vec3::new(max_xy, min_xy, z);
+            let v2 = Vec3::new(max_xy, max_xy, z);
+            let v3 = Vec3::new(min_xy, max_xy, z);
+            // Explicitly close the loop by repeating the first vertex
+            layer.polylines.push(Polyline { points: vec![v0, v1, v2, v3, v0], radius: line_radius });
+            layers.push(layer);
+        }
+
+        // Top layer: solid infill with lines along X (sweeping Y)
+        let z_top = (num_layers.saturating_sub(1)) as f32 * layer_height;
+        let mut top = FDMLayer { z: z_top, polylines: Vec::new() };
+        let mut y = min_xy + edge_margin;
+        while y <= max_xy - edge_margin + 1e-6 {
+            top.polylines.push(Polyline {
+                points: vec![Vec3::new(min_xy + edge_margin, y, z_top), Vec3::new(max_xy - edge_margin, y, z_top)],
+                radius: line_radius,
+            });
+            y += spacing;
+        }
+        layers.push(top);
+
+        FDMPath { layers }
+    }
+}
+
 // Orbit camera (math helpers only, UI/IO lives in the bin)
 pub struct Camera {
     pub target: Vec3,

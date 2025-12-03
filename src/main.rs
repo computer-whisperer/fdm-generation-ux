@@ -25,6 +25,7 @@ use winit::platform::web::{WindowExtWebSys, WindowAttributesExtWebSys};
 
 // Reuse shared types and shader from the library crate to avoid duplication
 use gcode_mesh::{Camera, Spline, SHADER_WGSL};
+use gcode_mesh::FDMPath;
 
 // Note: The renderer and app logic live in this binary; math/data and shader live in the lib.
 
@@ -437,9 +438,10 @@ impl App {
         // 3D renderer
         let mut renderer3d = Renderer3D::new(&device, &config);
 
-        // Build a sample spline (circle)
-        let spline = Spline::circle(Vec3::new(0.0, 0.0, 0.0), Vec3::Y, 1.0, 256, 0.002);
-        renderer3d.upload_splines(&device, &[spline]);
+        // Build layered FDM-style demo geometry: hollow cube
+        let fdm = FDMPath::generate_cube();
+        let splines = fdm.generate_splines();
+        renderer3d.upload_splines(&device, &splines);
 
         let camera = Camera {
             target: Vec3::ZERO,
