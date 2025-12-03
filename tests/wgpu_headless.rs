@@ -59,7 +59,7 @@ fn shader_compiles_headless_and_pipeline_links() {
 
     // Vertex buffer layouts matching the shader interface
     const QUAD_VERTEX_STRIDE: u64 = 8; // vec2<f32>
-    const INSTANCE_STRIDE: u64 = 32; // vec3 + f32 + vec3 + f32 (std140-like packed as in our struct)
+    const INSTANCE_STRIDE: u64 = 40; // p0(vec3) + p1(vec3) + radius(f32) + color(vec3)
 
     let vertex_buffers = [
         wgpu::VertexBufferLayout {
@@ -70,7 +70,7 @@ fn shader_compiles_headless_and_pipeline_links() {
         wgpu::VertexBufferLayout {
             array_stride: INSTANCE_STRIDE,
             step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &wgpu::vertex_attr_array![1 => Float32x3, 2 => Float32, 3 => Float32x3],
+            attributes: &wgpu::vertex_attr_array![1 => Float32x3, 2 => Float32x3, 3 => Float32, 4 => Float32x3],
         },
     ];
 

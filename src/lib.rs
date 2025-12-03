@@ -10,37 +10,67 @@ struct Camera {
 
 @group(0) @binding(0) var<uniform> u_camera: Camera;
 
+// Thick line segment impostor (capsule) rendered from a unit quad per instance.
+// Instance attributes describe a segment [p0,p1] in world space and a world-space radius.
 struct VsIn {
-    @location(0) corner: vec2<f32>,     // from quad vertex [-1,1]
-    @location(1) position: vec3<f32>,   // instance
-    @location(2) radius: f32,           // instance
-    @location(3) color: vec3<f32>,      // instance
+    @location(0) corner: vec2<f32>,     // from quad vertex in [-1,1]^2 (x=thickness axis, y=segment axis)
+    @location(1) p0: vec3<f32>,         // instance
+    @location(2) p1: vec3<f32>,         // instance
+    @location(3) radius: f32,           // instance (world units)
+    @location(4) color: vec3<f32>,      // instance
 };
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) color: vec3<f32>,
+    @location(1) v_local: vec2<f32>,    // (t, s) = (perp, along) in world units
+    @location(2) @interpolate(flat) half_len: f32,
+    @location(3) @interpolate(flat) radius: f32,
 };
 
 @vertex
 fn vs_main(in: VsIn) -> VsOut {
-    // Build camera-facing basis (approx) using world up.
-    let to_eye = normalize(u_camera.eye - in.position);
-    var up = vec3<f32>(0.0, 1.0, 0.0);
-    if (abs(dot(up, to_eye)) > 0.99) { up = vec3<f32>(0.0, 0.0, 1.0); }
-    let right = normalize(cross(up, to_eye));
-    let true_up = normalize(cross(to_eye, right));
+    let center = 0.5 * (in.p0 + in.p1);
+    var axis = in.p1 - in.p0;
+    let seg_len = max(length(axis), 1e-6);
+    axis = axis / seg_len; // normalize
 
-    let half_size = in.radius;
-    let world_pos = in.position + right * (in.corner.x * half_size) + true_up * (in.corner.y * half_size);
+    // Camera-facing right vector for billboard thickness
+    let to_eye = normalize(u_camera.eye - center);
+    var right = cross(axis, to_eye);
+    let rl = length(right);
+    // Fallback when view is parallel to axis
+    if (rl < 1e-4) {
+        right = normalize(cross(axis, vec3<f32>(0.0, 1.0, 0.0)));
+        if (length(right) < 1e-4) {
+            right = normalize(cross(axis, vec3<f32>(1.0, 0.0, 0.0)));
+        }
+    } else {
+        right = right / rl;
+    }
+
+    let half_len = 0.5 * seg_len;
+    // Local coordinates in segment frame
+    let t = in.corner.x * in.radius;     // perpendicular (thickness)
+    let s = in.corner.y * half_len;      // along segment
+
+    let world_pos = center + right * t + axis * s;
+
     var out: VsOut;
     out.pos = u_camera.view_proj * vec4<f32>(world_pos, 1.0);
     out.color = in.color;
+    out.v_local = vec2<f32>(t, s);
+    out.half_len = half_len;
+    out.radius = in.radius;
     return out;
 }
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    // Capsule SDF in the (t,s) 2D space where s is along the segment and t is perpendicular.
+    let q = vec2<f32>(abs(in.v_local.y) - in.half_len, in.v_local.x);
+    let outside = length(max(q, vec2<f32>(0.0, 0.0)));
+    if (outside > in.radius) { discard; }
     return vec4<f32>(in.color, 1.0);
 }
 "#;

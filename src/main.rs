@@ -23,105 +23,10 @@ use wasm_bindgen::prelude::*;
 #[cfg(target_arch = "wasm32")]
 use winit::platform::web::{WindowExtWebSys, WindowAttributesExtWebSys};
 
-// WGSL shader code
-const SHADER_WGSL: &str = r#"
-struct Camera {
-    view_proj: mat4x4<f32>,
-    eye: vec3<f32>,
-    _pad0: f32,
-};
+// Reuse shared types and shader from the library crate to avoid duplication
+use gcode_mesh::{Camera, Spline, SHADER_WGSL};
 
-@group(0) @binding(0) var<uniform> u_camera: Camera;
-
-struct VsIn {
-    @location(0) corner: vec2<f32>,     // from quad vertex [-1,1]
-    @location(1) position: vec3<f32>,   // instance
-    @location(2) radius: f32,           // instance
-    @location(3) color: vec3<f32>,      // instance
-};
-
-struct VsOut {
-    @builtin(position) pos: vec4<f32>,
-    @location(0) color: vec3<f32>,
-};
-
-@vertex
-fn vs_main(in: VsIn) -> VsOut {
-    // Build camera-facing basis (approx) using world up.
-    let to_eye = normalize(u_camera.eye - in.position);
-    var up = vec3<f32>(0.0, 1.0, 0.0);
-    if (abs(dot(up, to_eye)) > 0.99) { up = vec3<f32>(0.0, 0.0, 1.0); }
-    let right = normalize(cross(up, to_eye));
-    let true_up = normalize(cross(to_eye, right));
-
-    let half_size = in.radius;
-    let world_pos = in.position + right * (in.corner.x * half_size) + true_up * (in.corner.y * half_size);
-    var out: VsOut;
-    out.pos = u_camera.view_proj * vec4<f32>(world_pos, 1.0);
-    out.color = in.color;
-    return out;
-}
-
-@fragment
-fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    return vec4<f32>(in.color, 1.0);
-}
-"#;
-
-// Simple spline representation: list of 3D points with a radius.
-#[derive(Clone, Debug)]
-struct Spline {
-    points: Vec<Vec3>,
-    radius: f32,
-}
-
-impl Spline {
-    fn circle(center: Vec3, normal: Vec3, radius: f32, segments: usize, tube_radius: f32) -> Self {
-        // Build an orthonormal basis around normal
-        let n = normal.normalize();
-        let tangent = if n.x.abs() < 0.9 { n.cross(Vec3::X).normalize() } else { n.cross(Vec3::Y).normalize() };
-        let bitangent = n.cross(tangent);
-        let mut points = Vec::with_capacity(segments);
-        for i in 0..segments {
-            let t = i as f32 / segments as f32 * std::f32::consts::TAU;
-            let p = center + radius * (t.cos() * tangent + t.sin() * bitangent);
-            points.push(p);
-        }
-        Spline { points, radius: tube_radius }
-    }
-}
-
-// Orbit camera
-struct Camera {
-    target: Vec3,
-    distance: f32,
-    yaw: f32,
-    pitch: f32,
-    aspect: f32,
-    fov_y: f32,
-    znear: f32,
-    zfar: f32,
-}
-
-impl Camera {
-    fn view_matrix(&self) -> Mat4 {
-        let dir = Vec3::new(
-            self.yaw.cos() * self.pitch.cos(),
-            self.pitch.sin(),
-            self.yaw.sin() * self.pitch.cos(),
-        );
-        let eye = self.target - dir * self.distance;
-        Mat4::look_at_rh(eye, self.target, Vec3::Y)
-    }
-
-    fn proj_matrix(&self) -> Mat4 {
-        Mat4::perspective_rh_gl(self.fov_y, self.aspect, self.znear, self.zfar)
-    }
-
-    fn view_proj(&self) -> Mat4 {
-        self.proj_matrix() * self.view_matrix()
-    }
-}
+// Note: The renderer and app logic live in this binary; math/data and shader live in the lib.
 
 // Vertex for the unit quad used for billboarding tubes (4 corners)
 #[repr(C)]
@@ -130,14 +35,14 @@ struct QuadVertex {
     corner: [f32; 2], // -1..1 in screen-facing quad space
 }
 
-// Instance per spline point
+// Instance per spline segment
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
-struct PointInstance {
-    position: [f32; 3],
+struct SegmentInstance {
+    p0: [f32; 3],
+    p1: [f32; 3],
     radius: f32,
     color: [f32; 3],
-    _pad: f32,
 }
 
 #[repr(C)]
@@ -262,9 +167,9 @@ impl Renderer3D {
             },
             // Instance buffer
             wgpu::VertexBufferLayout {
-                array_stride: std::mem::size_of::<PointInstance>() as u64,
+                array_stride: std::mem::size_of::<SegmentInstance>() as u64,
                 step_mode: wgpu::VertexStepMode::Instance,
-                attributes: &wgpu::vertex_attr_array![1 => Float32x3, 2 => Float32, 3 => Float32x3],
+                attributes: &wgpu::vertex_attr_array![1 => Float32x3, 2 => Float32x3, 3 => Float32, 4 => Float32x3],
             },
         ];
 
@@ -289,7 +194,7 @@ impl Renderer3D {
                 })],
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             }),
-            primitive: wgpu::PrimitiveState { cull_mode: Some(wgpu::Face::Back), ..Default::default() },
+            primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: depth.format,
                 depth_write_enabled: true,
@@ -321,9 +226,18 @@ impl Renderer3D {
     fn upload_splines(&mut self, device: &wgpu::Device, splines: &[Spline]) {
         self.splines.clear();
         for s in splines {
-            let mut instances = Vec::with_capacity(s.points.len());
-            for p in &s.points {
-                instances.push(PointInstance { position: p.to_array(), radius: s.radius, color: [0.1, 0.8, 1.0], _pad: 0.0 });
+            if s.points.len() < 2 { continue; }
+            let mut instances: Vec<SegmentInstance> = Vec::with_capacity(s.points.len());
+            for i in 0..(s.points.len() - 1) {
+                let p0 = s.points[i];
+                let p1 = s.points[i + 1];
+                instances.push(SegmentInstance { p0: p0.to_array(), p1: p1.to_array(), radius: s.radius, color: [0.1, 0.8, 1.0] });
+            }
+            // Heuristic: close the loop if endpoints are near relative to radius (useful for circles)
+            if (s.points[0] - *s.points.last().unwrap()).length() < s.radius * 10.0 {
+                let p0 = *s.points.last().unwrap();
+                let p1 = s.points[0];
+                instances.push(SegmentInstance { p0: p0.to_array(), p1: p1.to_array(), radius: s.radius, color: [0.1, 0.8, 1.0] });
             }
             let instance_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("instances"),
@@ -524,7 +438,7 @@ impl App {
         let mut renderer3d = Renderer3D::new(&device, &config);
 
         // Build a sample spline (circle)
-        let spline = Spline::circle(Vec3::new(0.0, 0.0, 0.0), Vec3::Y, 1.0, 256, 0.02);
+        let spline = Spline::circle(Vec3::new(0.0, 0.0, 0.0), Vec3::Y, 1.0, 256, 0.002);
         renderer3d.upload_splines(&device, &[spline]);
 
         let camera = Camera {
