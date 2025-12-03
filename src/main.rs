@@ -511,7 +511,7 @@ impl App {
                 if self.mouse_down {
                     if let Some(prev) = self.last_cursor_pos {
                         let delta = pos - prev;
-                        self.camera.yaw += delta.x * 0.002;
+                        self.camera.yaw -= delta.x * 0.002;
                         self.camera.pitch = (self.camera.pitch - delta.y * 0.002).clamp(-1.54, 1.54);
                     }
                 }
@@ -574,19 +574,19 @@ impl App {
         let bg_color = egui::Color32::from_rgba_unmultiplied(0, 0, 0, 64);
         painter.circle_filled(center, 0.6 * size, bg_color);
 
-        // Compute camera basis from yaw/pitch (match the 3D camera exactly)
+        // Compute camera basis from yaw/pitch with Z-up (match Camera::view_matrix)
         let forward = Vec3::new(
-            self.camera.yaw.cos() * self.camera.pitch.cos(),
-            self.camera.pitch.sin(),
-            self.camera.yaw.sin() * self.camera.pitch.cos(),
+            self.camera.yaw.cos() * self.camera.pitch.cos(), // x
+            self.camera.yaw.sin() * self.camera.pitch.cos(), // y
+            self.camera.pitch.sin(),                         // z
         )
         .normalize();
 
-        // Derive a right-handed basis consistent with look_at_rh (R = F x Up)
-        let mut right = forward.cross(Vec3::Y);
+        // Derive a right-handed basis consistent with look_at_rh (R = F x Up) using Up=Z
+        let mut right = forward.cross(Vec3::Z);
         if right.length() < 1e-4 {
-            // Fallback if forward ~ parallel to Y
-            right = forward.cross(Vec3::Z);
+            // Fallback if forward ~ parallel to Z
+            right = forward.cross(Vec3::X);
         }
         right = right.normalize();
         let up = right.cross(forward).normalize();
@@ -656,10 +656,11 @@ impl App {
         let view = self.camera.view_matrix();
         let proj = self.camera.proj_matrix();
         let view_proj = proj * view;
+        // Match Camera::view_matrix Z-up convention
         let dir = Vec3::new(
-            self.camera.yaw.cos() * self.camera.pitch.cos(),
-            self.camera.pitch.sin(),
-            self.camera.yaw.sin() * self.camera.pitch.cos(),
+            self.camera.yaw.cos() * self.camera.pitch.cos(), // x
+            self.camera.yaw.sin() * self.camera.pitch.cos(), // y
+            self.camera.pitch.sin(),                         // z
         );
         let eye = self.camera.target - dir * self.camera.distance;
         self.renderer3d.update_camera(&self.queue, view_proj, eye);

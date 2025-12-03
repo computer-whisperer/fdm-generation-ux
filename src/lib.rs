@@ -41,7 +41,8 @@ fn vs_main(in: VsIn) -> VsOut {
     let rl = length(right);
     // Fallback when view is parallel to axis
     if (rl < 1e-4) {
-        right = normalize(cross(axis, vec3<f32>(0.0, 1.0, 0.0)));
+        // Prefer Z-up for fallback in a Z-up world; then try X
+        right = normalize(cross(axis, vec3<f32>(0.0, 0.0, 1.0)));
         if (length(right) < 1e-4) {
             right = normalize(cross(axis, vec3<f32>(1.0, 0.0, 0.0)));
         }
@@ -209,13 +210,14 @@ pub struct Camera {
 
 impl Camera {
     pub fn view_matrix(&self) -> Mat4 {
+        // Z-up convention: yaw rotates around +Z, pitch elevates from XY-plane
         let dir = Vec3::new(
-            self.yaw.cos() * self.pitch.cos(),
-            self.pitch.sin(),
-            self.yaw.sin() * self.pitch.cos(),
+            self.yaw.cos() * self.pitch.cos(), // x
+            self.yaw.sin() * self.pitch.cos(), // y
+            self.pitch.sin(),                  // z (up)
         );
         let eye = self.target - dir * self.distance;
-        Mat4::look_at_rh(eye, self.target, Vec3::Y)
+        Mat4::look_at_rh(eye, self.target, Vec3::Z)
     }
 
     pub fn proj_matrix(&self) -> Mat4 {
