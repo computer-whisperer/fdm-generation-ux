@@ -5,14 +5,15 @@ edition = "2024"
 
 [dependencies]
 winit = { version = "0.30", features = ["rwh_05"] }
-pollster = "0.3"
-egui = "0.29"
-egui-winit = { version = "0.29", default-features = false }
-egui-wgpu = { version = "0.29", features = ["winit"] }
-glam = "0.28"
-bytemuck = { version = "1.15", features = ["derive"] }
+pollster = "0.4"
+egui = "0.33"
+egui-winit = { version = "0.33", default-features = false }
+egui-wgpu = { version = "0.33", features = ["winit"] }
+glam = "0.30"
+bytemuck = { version = "1.24", features = ["derive"] }
 anyhow = "1.0"
-wgpu = { version = "22.1", features = ["webgpu"] }
+wgpu = { version = "27.0.1", features = ["webgpu"] }
+web-time = "1"
 
 # WebAssembly support
 wasm-bindgen = { version = "0.2", optional = true }
@@ -40,4 +41,4 @@ opt-level = 1
 opt-level = 3
 
 [dev-dependencies]
-wgpu = { version = "22.1" }
+wgpu = { version = "27.0.1" }

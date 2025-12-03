@@ -1,6 +1,6 @@
 #![cfg_attr(target_arch = "wasm32", no_main)]
 
-use std::time::Instant;
+use web_time::Instant;
 use std::borrow::Cow;
 
 use anyhow::Result;
@@ -14,11 +14,14 @@ use egui_winit::winit as winit;
 use winit::dpi::PhysicalSize;
 use winit::event::{ElementState, Event, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::EventLoop;
+use winit::event_loop::ControlFlow;
 use std::sync::Arc;
 use winit::window::Window;
 
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::*;
+#[cfg(target_arch = "wasm32")]
+use winit::platform::web::{WindowExtWebSys, WindowAttributesExtWebSys};
 
 // WGSL shader code
 const SHADER_WGSL: &str = r#"
@@ -272,13 +275,13 @@ impl Renderer3D {
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
-                entry_point: "vs_main",
+                entry_point: Some("vs_main"),
                 buffers: &vertex_buffers,
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
-                entry_point: "fs_main",
+                entry_point: Some("fs_main"),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: config.format,
                     blend: Some(wgpu::BlendState::ALPHA_BLENDING),
@@ -342,6 +345,7 @@ impl Renderer3D {
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view,
                 resolve_target: None,
+                depth_slice: None,
                 ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.02, g: 0.02, b: 0.03, a: 1.0 }), store: wgpu::StoreOp::Store },
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -378,27 +382,39 @@ struct App {
     camera: Camera,
     last_cursor_pos: Option<Vec2>,
     mouse_down: bool,
+
+    #[cfg(target_arch = "wasm32")]
+    dbg_last_log: Instant,
+    #[cfg(target_arch = "wasm32")]
+    dbg_about_to_wait: u32,
+    #[cfg(target_arch = "wasm32")]
+    dbg_redraw: u32,
+    #[cfg(target_arch = "wasm32")]
+    dbg_input: u32,
 }
 
 impl App {
     async fn new(event_loop: &EventLoop<()>) -> Result<Self> {
-        let window: Arc<Window> = if cfg!(target_arch = "wasm32") {
+        #[cfg(target_arch = "wasm32")]
+        let window: Arc<Window> = {
             let attrs = winit::window::Window::default_attributes()
                 .with_title("gcode-mesh")
-                .with_inner_size(PhysicalSize::new(900, 600));
+                .with_inner_size(PhysicalSize::new(900, 600))
+                // On web, don’t prevent the browser’s default handling of keys like F12.
+                // This also avoids blocking other browser-level shortcuts.
+                .with_prevent_default(false);
             let w = Arc::new(event_loop.create_window(attrs)?);
 
-            #[cfg(target_arch = "wasm32")]
-            {
-                use winit::platform::web::WindowExtWebSys;
-                let canvas = w.canvas().unwrap();
-                let window = web_sys::window().unwrap();
-                let document = window.document().unwrap();
-                let body = document.body().unwrap();
-                body.append_child(&canvas).unwrap();
-            }
+            let canvas = w.canvas().unwrap();
+            let window = web_sys::window().unwrap();
+            let document = window.document().unwrap();
+            let body = document.body().unwrap();
+            body.append_child(&canvas).unwrap();
             w
-        } else {
+        };
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let window: Arc<Window> = {
             let attrs = winit::window::Window::default_attributes()
                 .with_title("gcode-mesh")
                 .with_inner_size(PhysicalSize::new(1280, 800));
@@ -409,7 +425,7 @@ impl App {
         let instance = {
             #[cfg(target_arch = "wasm32")]
             {
-                wgpu::Instance::new(wgpu::InstanceDescriptor {
+                wgpu::Instance::new(&wgpu::InstanceDescriptor {
                     // Prefer WebGPU in the browser, but allow GL(WebGL) fallback if present
                     backends: wgpu::Backends::BROWSER_WEBGPU | wgpu::Backends::GL,
                     ..Default::default()
@@ -417,7 +433,7 @@ impl App {
             }
             #[cfg(not(target_arch = "wasm32"))]
             {
-                wgpu::Instance::new(wgpu::InstanceDescriptor::default())
+                wgpu::Instance::new(&wgpu::InstanceDescriptor::default())
             }
         };
         #[cfg(target_arch = "wasm32")]
@@ -433,8 +449,7 @@ impl App {
                 compatible_surface: Some(&surface),
                 force_fallback_adapter: false,
             })
-            .await
-            .ok_or_else(|| anyhow::anyhow!("No suitable GPU adapters found"))?;
+            .await?;
         #[cfg(target_arch = "wasm32")]
         {
             let ai = adapter.get_info();
@@ -457,15 +472,14 @@ impl App {
         };
 
         let (device, queue) = adapter
-            .request_device(
-                &wgpu::DeviceDescriptor {
-                    required_features: wgpu::Features::empty(),
-                    required_limits,
-                    label: None,
-                    memory_hints: wgpu::MemoryHints::Performance,
-                },
-                None,
-            )
+            .request_device(&wgpu::DeviceDescriptor {
+                required_features: wgpu::Features::empty(),
+                required_limits,
+                label: None,
+                memory_hints: wgpu::MemoryHints::Performance,
+                experimental_features: Default::default(),
+                trace: wgpu::Trace::default(),
+            })
             .await?;
 
         let caps = surface.get_capabilities(&adapter);
@@ -504,7 +518,7 @@ impl App {
         // egui setup
         let egui_ctx = EguiContext::default();
         let egui_winit = EguiWinitState::new(egui_ctx.clone(), egui::ViewportId::ROOT, &window, None, None, None);
-        let mut egui_renderer = EguiRenderer::new(&device, surface_format, None, 1, false);
+        let mut egui_renderer = EguiRenderer::new(&device, surface_format, egui_wgpu::RendererOptions::default());
 
         // 3D renderer
         let mut renderer3d = Renderer3D::new(&device, &config);
@@ -537,16 +551,46 @@ impl App {
             camera,
             last_cursor_pos: None,
             mouse_down: false,
+            #[cfg(target_arch = "wasm32")]
+            dbg_last_log: Instant::now(),
+            #[cfg(target_arch = "wasm32")]
+            dbg_about_to_wait: 0,
+            #[cfg(target_arch = "wasm32")]
+            dbg_redraw: 0,
+            #[cfg(target_arch = "wasm32")]
+            dbg_input: 0,
         })
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn dbg_log_if_needed(&mut self) {
+        let now = Instant::now();
+        if now.duration_since(self.dbg_last_log).as_millis() >= 1000 {
+            web_sys::console::log_1(
+                &format!(
+                    "wasm dbg: AboutToWait={} Redraw={} WindowEvents={}",
+                    self.dbg_about_to_wait, self.dbg_redraw, self.dbg_input
+                )
+                .into(),
+            );
+            self.dbg_last_log = now;
+            self.dbg_about_to_wait = 0;
+            self.dbg_redraw = 0;
+            self.dbg_input = 0;
+        }
     }
 
     fn input(&mut self, event: &WindowEvent) -> bool {
         match event {
             WindowEvent::MouseInput { state, button: MouseButton::Right, .. } => {
+                #[cfg(target_arch = "wasm32")]
+                { self.dbg_input = self.dbg_input.saturating_add(1); }
                 self.mouse_down = *state == ElementState::Pressed;
                 true
             }
             WindowEvent::CursorMoved { position, .. } => {
+                #[cfg(target_arch = "wasm32")]
+                { self.dbg_input = self.dbg_input.saturating_add(1); }
                 let pos = Vec2::new(position.x as f32, position.y as f32);
                 if self.mouse_down {
                     if let Some(prev) = self.last_cursor_pos {
@@ -559,11 +603,15 @@ impl App {
                 true
             }
             WindowEvent::MouseWheel { delta, .. } => {
+                #[cfg(target_arch = "wasm32")]
+                { self.dbg_input = self.dbg_input.saturating_add(1); }
                 let scroll = match delta { MouseScrollDelta::LineDelta(_, y) => *y, MouseScrollDelta::PixelDelta(p) => p.y as f32 };
                 self.camera.distance = (self.camera.distance * (1.0 - scroll * 0.1)).clamp(0.5, 50.0);
                 true
             }
             WindowEvent::Resized(size) => {
+                #[cfg(target_arch = "wasm32")]
+                { self.dbg_input = self.dbg_input.saturating_add(1); }
                 if size.width > 0 && size.height > 0 {
                     self.config.width = size.width;
                     self.config.height = size.height;
@@ -590,6 +638,10 @@ impl App {
     }
 
     fn frame(&mut self, start_time: Instant) -> Result<()> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.dbg_redraw = self.dbg_redraw.saturating_add(1);
+        }
         // Begin egui frame
         let raw_input = self.egui_winit.take_egui_input(&self.window);
         self.egui_ctx.begin_frame(raw_input);
@@ -621,6 +673,10 @@ impl App {
                     wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated => {
                         // Reconfigure the surface if lost or outdated
                         self.surface.configure(&self.device, &self.config);
+                        return Ok(());
+                    }
+                    wgpu::SurfaceError::Other => {
+                        // Unknown error; skip this frame
                         return Ok(());
                     }
                     wgpu::SurfaceError::OutOfMemory => {
@@ -655,6 +711,7 @@ impl App {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
                     resolve_target: None,
+                    depth_slice: None,
                     ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,
@@ -673,6 +730,11 @@ impl App {
         self.egui_winit.handle_platform_output(&self.window, full_output.platform_output);
         for id in &full_output.textures_delta.free {
             self.egui_renderer.free_texture(id);
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.dbg_log_if_needed();
         }
 
         // Request redraw continuously (simple animation loop)
@@ -718,9 +780,21 @@ async fn run_async() -> Result<()> {
                 }
             }
             Event::AboutToWait => {
-                // Avoid tight redraw loops on WebAssembly; rely on explicit requests
+                // Configure control flow per platform to avoid busy loops on web.
+                #[cfg(target_arch = "wasm32")]
+                {
+                    // Use Wait on web so winit ties wakeups to requestAnimationFrame and input.
+                    elwt.set_control_flow(ControlFlow::Wait);
+                    // Drive one frame per RAF tick. This ensures redraw happens at display rate
+                    // without spinning the event loop and starving the browser.
+                    app.window.request_redraw();
+                    app.dbg_about_to_wait = app.dbg_about_to_wait.saturating_add(1);
+                    app.dbg_log_if_needed();
+                }
                 #[cfg(not(target_arch = "wasm32"))]
                 {
+                    // Continuously redraw on native platforms.
+                    elwt.set_control_flow(ControlFlow::Poll);
                     app.window.request_redraw();
                 }
             }
