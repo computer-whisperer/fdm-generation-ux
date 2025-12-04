@@ -254,6 +254,294 @@ impl FDMPath {
 
         FDMPath { layers }
     }
+
+    /// Generate a gyroid-style infill inside a cube centered at the origin.
+    ///
+    /// The cube spans [-side/2, side/2] in X and Y, and [0, side] in Z.
+    /// `density` roughly controls the number of gyroid cells across the cube.
+    /// `iso_level` is the scalar value to contour (0.0 gives a symmetric gyroid).
+    pub fn generate_gyroid_cube(
+        side: f32,
+        layer_height: f32,
+        line_radius: f32,
+        density: f32,
+        iso_level: f32,
+    ) -> Self {
+        let half = 0.5 * side;
+        let min_xy = -half;
+        let max_xy = half;
+
+        let total_height = side;
+        let num_layers = (total_height / layer_height)
+            .round()
+            .max(1.0) as usize;
+
+        // Spatial frequency: density ≈ number of cells per side.
+        // k = 2π * density / side gives that many periods across the cube.
+        let k = std::f32::consts::TAU * density / side.max(1e-6);
+
+        // 2D grid resolution for marching squares. Increase for smoother curves.
+        let grid_resolution: usize = 64; // 64×64 per layer is a good starting point
+        let nx = grid_resolution;
+        let ny = grid_resolution;
+
+        let dx = (max_xy - min_xy) / nx as f32;
+        let dy = (max_xy - min_xy) / ny as f32;
+
+        let mut layers = Vec::with_capacity(num_layers);
+
+        for li in 0..num_layers {
+            let z = li as f32 * layer_height;
+
+            // Sample gyroid scalar field on a 2D grid at this z.
+            // We lay samples at grid node positions.
+            let mut field = vec![0.0f32; (nx + 1) * (ny + 1)];
+
+            for j in 0..=ny {
+                let y = min_xy + j as f32 * dy;
+                for i in 0..=nx {
+                    let x = min_xy + i as f32 * dx;
+                    let gx = (k * x).sin() * (k * y).cos()
+                        + (k * y).sin() * (k * z).cos()
+                        + (k * z).sin() * (k * x).cos();
+                    field[j * (nx + 1) + i] = gx;
+                }
+            }
+
+            // Extract iso-contours at iso_level using marching squares.
+            let contours = marching_squares_iso_contours(
+                min_xy,
+                max_xy,
+                min_xy,
+                max_xy,
+                nx,
+                ny,
+                &field,
+                iso_level,
+            );
+
+            let mut polylines = Vec::new();
+
+            for contour in contours {
+                if contour.len() < 2 {
+                    continue;
+                }
+                let mut points = Vec::with_capacity(contour.len());
+                for (x, y) in contour {
+                    points.push(Vec3::new(x, y, z));
+                }
+                // Skip nearly degenerate polylines
+                if points.first() != points.last() && points.len() >= 2 {
+                    polylines.push(Polyline { points, radius: line_radius });
+                }
+            }
+
+            layers.push(FDMLayer { z, polylines });
+        }
+
+        FDMPath { layers }
+    }
+}
+
+// Simple marching-squares implementation for a rectangular grid of samples.
+//
+// The grid is (nx+1) by (ny+1) samples over [min_x,max_x]×[min_y,max_y].
+// `field` length must be (nx+1)*(ny+1).
+// Returns a list of open contour polylines; each polyline is Vec<(x, y)>.
+fn marching_squares_iso_contours(
+    min_x: f32,
+    max_x: f32,
+    min_y: f32,
+    max_y: f32,
+    nx: usize,
+    ny: usize,
+    field: &[f32],
+    iso: f32,
+) -> Vec<Vec<(f32, f32)>> {
+    fn idx(i: usize, j: usize, nx: usize) -> usize {
+        j * (nx + 1) + i
+    }
+
+    let dx = (max_x - min_x) / nx as f32;
+    let dy = (max_y - min_y) / ny as f32;
+
+    // Linear interpolation along an edge between (x0,y0,v0) and (x1,y1,v1) at iso.
+    fn interp(x0: f32, y0: f32, v0: f32, x1: f32, y1: f32, v1: f32, iso: f32) -> (f32, f32) {
+        let denom = v1 - v0;
+        if denom.abs() < 1e-6 {
+            return ((x0 + x1) * 0.5, (y0 + y1) * 0.5);
+        }
+        let t = (iso - v0) / denom;
+        (x0 + t * (x1 - x0), y0 + t * (y1 - y0))
+    }
+
+    // Collect all small segments first
+    let mut segments: Vec<((f32, f32), (f32, f32))> = Vec::new();
+
+    for j in 0..ny {
+        let y0 = min_y + j as f32 * dy;
+        let y1 = y0 + dy;
+        for i in 0..nx {
+            let x0 = min_x + i as f32 * dx;
+            let x1 = x0 + dx;
+
+            // Corner scalar values:
+            // v0 -- v1
+            // |     |
+            // v3 -- v2
+            let v0 = field[idx(i, j, nx)];
+            let v1 = field[idx(i + 1, j, nx)];
+            let v2 = field[idx(i + 1, j + 1, nx)];
+            let v3 = field[idx(i, j + 1, nx)];
+
+            let s0 = v0 > iso;
+            let s1 = v1 > iso;
+            let s2 = v2 > iso;
+            let s3 = v3 > iso;
+
+            let case_index =
+                (s0 as u8) | ((s1 as u8) << 1) | ((s2 as u8) << 2) | ((s3 as u8) << 3);
+
+            if case_index == 0 || case_index == 0b1111 {
+                continue; // no crossings in this cell
+            }
+
+            // For each of the 4 edges, check if the iso-level is crossed.
+            // Edge numbering:
+            //  e0: v0-v1 (bottom)
+            //  e1: v1-v2 (right)
+            //  e2: v2-v3 (top)
+            //  e3: v3-v0 (left)
+            let mut edge_points: [(f32, f32); 4] = [(0.0, 0.0); 4];
+            let mut edge_used = [false; 4];
+
+            // e0: bottom
+            if (v0 > iso) != (v1 > iso) {
+                edge_points[0] = interp(x0, y0, v0, x1, y0, v1, iso);
+                edge_used[0] = true;
+            }
+            // e1: right
+            if (v1 > iso) != (v2 > iso) {
+                edge_points[1] = interp(x1, y0, v1, x1, y1, v2, iso);
+                edge_used[1] = true;
+            }
+            // e2: top
+            if (v2 > iso) != (v3 > iso) {
+                edge_points[2] = interp(x1, y1, v2, x0, y1, v3, iso);
+                edge_used[2] = true;
+            }
+            // e3: left
+            if (v3 > iso) != (v0 > iso) {
+                edge_points[3] = interp(x0, y1, v3, x0, y0, v0, iso);
+                edge_used[3] = true;
+            }
+
+            // Collect the indices of intersected edges
+            let mut active_edges = Vec::new();
+            for e in 0..4 {
+                if edge_used[e] {
+                    active_edges.push(e);
+                }
+            }
+
+            match active_edges.len() {
+                0 | 1 => {
+                    // Nothing or degenerate; ignore
+                }
+                2 => {
+                    // Simple case: one segment between the two intersection points
+                    let p0 = edge_points[active_edges[0]];
+                    let p1 = edge_points[active_edges[1]];
+                    segments.push((p0, p1));
+                }
+                4 => {
+                    // Ambiguous saddle case (like 0b0101 or 0b1010).
+                    // Use average value at the cell center to choose connectivity.
+                    let xc = 0.5 * (x0 + x1);
+                    let yc = 0.5 * (y0 + y1);
+                    let vc = {
+                        let gx = xc;
+                        let gy = yc;
+                        // Bilinear interpolate from corners (approximate center scalar)
+                        0.25 * (v0 + v1 + v2 + v3) // sufficient heuristic
+                    };
+                    let center_sign = vc > iso;
+
+                    // Standard heuristic:
+                    // If center is inside the same region as v0, connect (e0,e3) and (e1,e2),
+                    // otherwise connect (e0,e1) and (e2,e3).
+                    if center_sign == (v0 > iso) {
+                        segments.push((edge_points[0], edge_points[3]));
+                        segments.push((edge_points[1], edge_points[2]));
+                    } else {
+                        segments.push((edge_points[0], edge_points[1]));
+                        segments.push((edge_points[2], edge_points[3]));
+                    }
+                }
+                _ => {
+                    // Rare/degenerate patterns (numerical issues); ignore.
+                }
+            }
+        }
+    }
+
+    // Stitch segments into polylines by endpoint matching (simple O(n^2) heuristic).
+    // Good enough for visualization; optimize if needed.
+    let mut polylines: Vec<Vec<(f32, f32)>> = Vec::new();
+    let mut used = vec![false; segments.len()];
+
+    for i in 0..segments.len() {
+        if used[i] {
+            continue;
+        }
+        used[i] = true;
+        let (mut a, mut b) = segments[i];
+        let mut line = vec![a, b];
+
+        let mut extended = true;
+        while extended {
+            extended = false;
+            for j in 0..segments.len() {
+                if used[j] {
+                    continue;
+                }
+                let (s0, s1) = segments[j];
+                let eps = 1e-4;
+
+                if dist2(b, s0) < eps * eps {
+                    line.push(s1);
+                    b = s1;
+                    used[j] = true;
+                    extended = true;
+                } else if dist2(b, s1) < eps * eps {
+                    line.push(s0);
+                    b = s0;
+                    used[j] = true;
+                    extended = true;
+                } else if dist2(a, s0) < eps * eps {
+                    line.insert(0, s1);
+                    a = s1;
+                    used[j] = true;
+                    extended = true;
+                } else if dist2(a, s1) < eps * eps {
+                    line.insert(0, s0);
+                    a = s0;
+                    used[j] = true;
+                    extended = true;
+                }
+            }
+        }
+
+        polylines.push(line);
+    }
+
+    polylines
+}
+
+fn dist2(p: (f32, f32), q: (f32, f32)) -> f32 {
+    let dx = p.0 - q.0;
+    let dy = p.1 - q.1;
+    dx * dx + dy * dy
 }
 
 // Orbit camera (math helpers only, UI/IO lives in the bin)

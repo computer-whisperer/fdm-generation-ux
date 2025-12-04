@@ -578,8 +578,20 @@ impl App {
         let mut renderer3d = Renderer3D::new(&device, &config);
 
         // Build layered FDM-style demo geometry: hollow cube
-        let fdm = FDMPath::generate_cube();
-        let splines = fdm.generate_splines();
+        let side = 1.0;
+        let layer_height = 0.05;
+        let line_radius = 0.006;
+        let density = 2.0;    // try 1.5–3.0 to tune appearance
+        let iso_level = 0.0;
+
+        let path = FDMPath::generate_gyroid_cube(
+            side,
+            layer_height,
+            line_radius,
+            density,
+            iso_level,
+        );
+        let splines = path.generate_splines();
         renderer3d.upload_splines(&device, &splines);
         let layer_max_available = splines.iter().map(|s| s.layer_index).max().unwrap_or(0);
 
