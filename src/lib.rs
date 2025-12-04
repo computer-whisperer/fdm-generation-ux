@@ -139,6 +139,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 pub struct Spline {
     pub points: Vec<Vec3>,
     pub radius: f32,
+    // Metadata: which FDM layer this spline belongs to (0-based)
+    pub layer_index: u32,
 }
 
 impl Spline {
@@ -153,7 +155,7 @@ impl Spline {
             let p = center + radius * (t.cos() * tangent + t.sin() * bitangent);
             points.push(p);
         }
-        Spline { points, radius: tube_radius }
+        Spline { points, radius: tube_radius, layer_index: 0 }
     }
 }
 
@@ -179,9 +181,9 @@ pub struct FDMPath {
 impl FDMPath {
     pub fn generate_splines(&self) -> Vec<Spline> {
         let mut out = Vec::new();
-        for layer in &self.layers {
+        for (li, layer) in self.layers.iter().enumerate() {
             for pl in &layer.polylines {
-                out.push(Spline { points: pl.points.clone(), radius: pl.radius });
+                out.push(Spline { points: pl.points.clone(), radius: pl.radius, layer_index: li as u32 });
             }
         }
         out

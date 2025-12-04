@@ -98,6 +98,7 @@ impl DepthTexture {
 struct GpuSpline {
     instance_buffer: wgpu::Buffer,
     instance_count: u32,
+    layer_index: u32,
 }
 
 struct Renderer3D {
@@ -362,7 +363,7 @@ impl Renderer3D {
                 contents: bytemuck::cast_slice(&instances),
                 usage: wgpu::BufferUsages::VERTEX,
             });
-            self.splines.push(GpuSpline { instance_buffer, instance_count: instances.len() as u32 });
+            self.splines.push(GpuSpline { instance_buffer, instance_count: instances.len() as u32, layer_index: s.layer_index });
         }
     }
 
@@ -371,7 +372,7 @@ impl Renderer3D {
         queue.write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&cam_u));
     }
 
-    fn render(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, halos_enabled: bool) {
+    fn render(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, halos_enabled: bool, layer_min: u32, layer_max: u32) {
         let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("3d_render_pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -395,6 +396,7 @@ impl Renderer3D {
             rp.set_pipeline(&self.pipeline_halo);
             rp.set_bind_group(0, &self.camera_bind_group_halo, &[]);
             for s in &self.splines {
+                if s.layer_index < layer_min || s.layer_index > layer_max { continue; }
                 rp.set_vertex_buffer(1, s.instance_buffer.slice(..));
                 rp.draw_indexed(0..self.quad_index_count, 0, 0..s.instance_count);
             }
@@ -403,6 +405,7 @@ impl Renderer3D {
         rp.set_pipeline(&self.pipeline);
         rp.set_bind_group(0, &self.camera_bind_group, &[]);
         for s in &self.splines {
+            if s.layer_index < layer_min || s.layer_index > layer_max { continue; }
             rp.set_vertex_buffer(1, s.instance_buffer.slice(..));
             rp.draw_indexed(0..self.quad_index_count, 0, 0..s.instance_count);
         }
@@ -427,6 +430,10 @@ struct App {
     halo_scale: f32,
     halo_opacity: f32,
     halo_color: [f32; 3],
+    // Layer filtering
+    layer_min: u32,
+    layer_max: u32,
+    layer_max_available: u32,
     last_cursor_pos: Option<Vec2>,
     mouse_down: bool,
 
@@ -574,6 +581,7 @@ impl App {
         let fdm = FDMPath::generate_cube();
         let splines = fdm.generate_splines();
         renderer3d.upload_splines(&device, &splines);
+        let layer_max_available = splines.iter().map(|s| s.layer_index).max().unwrap_or(0);
 
         let camera = Camera {
             target: Vec3::ZERO,
@@ -601,6 +609,9 @@ impl App {
             halo_scale: 1.5,
             halo_opacity: 0.5,
             halo_color: [1.0, 1.0, 1.0],
+            layer_min: 0,
+            layer_max: layer_max_available,
+            layer_max_available,
             last_cursor_pos: None,
             mouse_down: false,
             #[cfg(target_arch = "wasm32")]
@@ -716,6 +727,15 @@ impl App {
                 };
                 self.queue.write_buffer(&self.renderer3d.shading_buffer_halo, 0, bytemuck::bytes_of(&u));
             }
+
+            ui.separator();
+            ui.label("Layers");
+            // Ensure range is valid when max available changed externally
+            if self.layer_max > self.layer_max_available { self.layer_max = self.layer_max_available; }
+            if self.layer_min > self.layer_max { self.layer_min = self.layer_max; }
+            ui.add(egui::Slider::new(&mut self.layer_min, 0..=self.layer_max_available).text("min layer"));
+            ui.add(egui::Slider::new(&mut self.layer_max, 0..=self.layer_max_available).text("max layer"));
+            if self.layer_min > self.layer_max { std::mem::swap(&mut self.layer_min, &mut self.layer_max); }
         });
 
         // Overlay: axis compass in the bottom-left corner
@@ -872,7 +892,7 @@ impl App {
         self.egui_renderer.update_buffers(&self.device, &self.queue, &mut encoder, &paint_jobs, &screen_desc);
 
         // 3D pass
-        self.renderer3d.render(&mut encoder, &view, self.halos_enabled);
+        self.renderer3d.render(&mut encoder, &view, self.halos_enabled, self.layer_min, self.layer_max);
 
         // egui pass
         {
