@@ -99,6 +99,22 @@ pub struct GyroidOptions {
     pub density: f32,
     pub iso_level: f32,
     pub grid_resolution: usize,
+    // Exterior cube perimeter toggles (per face)
+    // XY faces
+    pub perimeter_bottom: bool, // -Z
+    pub perimeter_top: bool,    // +Z
+    // Side faces (edges per layer)
+    pub perimeter_neg_x: bool,  // x = min
+    pub perimeter_pos_x: bool,  // x = max
+    pub perimeter_neg_y: bool,  // y = min
+    pub perimeter_pos_y: bool,  // y = max
+    // Top/Bottom face infill parameters
+    /// Spacing between parallel line segments on top/bottom faces.
+    /// Units are scene units (same as `side`).
+    pub face_fill_spacing: f32,
+    /// How far the top/bottom infill lines extend beyond the cube boundary
+    /// to overlap/intersect with exterior side edges.
+    pub face_overlap: f32,
 }
 
 impl Default for GyroidOptions {
@@ -110,6 +126,16 @@ impl Default for GyroidOptions {
             density: 2.0,
             iso_level: 0.0,
             grid_resolution: 64,
+            perimeter_bottom: false,
+            perimeter_top: false,
+            perimeter_neg_x: false,
+            perimeter_pos_x: false,
+            perimeter_neg_y: false,
+            perimeter_pos_y: false,
+            // Defaults derived from the default line_radius (0.006):
+            // spacing ≈ 2.5 * line_radius, overlap ≈ 0.5 * line_radius
+            face_fill_spacing: 0.015,
+            face_overlap: 0.003,
         }
     }
 }
@@ -181,6 +207,105 @@ pub fn generate_gyroid_cube_with(o: &GyroidOptions) -> FDMPath {
             // Skip nearly degenerate polylines
             if points.first() != points.last() && points.len() >= 2 {
                 polylines.push(Polyline { points, radius: o.line_radius });
+            }
+        }
+
+        // Add exterior cube perimeter per face
+        // Side faces are represented as single edges per layer along the boundary.
+        // Bottom/top faces are represented as parallel line segments a configurable spacing apart.
+        let v_min_x = min_xy;
+        let v_max_x = max_xy;
+        let v_min_y = min_xy;
+        let v_max_y = max_xy;
+
+        // Side edges: draw on every layer if enabled
+        if o.perimeter_neg_x {
+            polylines.push(Polyline {
+                points: vec![Vec3::new(v_min_x, v_min_y, z), Vec3::new(v_min_x, v_max_y, z)],
+                radius: o.line_radius,
+            });
+        }
+        if o.perimeter_pos_x {
+            polylines.push(Polyline {
+                points: vec![Vec3::new(v_max_x, v_min_y, z), Vec3::new(v_max_x, v_max_y, z)],
+                radius: o.line_radius,
+            });
+        }
+        if o.perimeter_neg_y {
+            polylines.push(Polyline {
+                points: vec![Vec3::new(v_min_x, v_min_y, z), Vec3::new(v_max_x, v_min_y, z)],
+                radius: o.line_radius,
+            });
+        }
+        if o.perimeter_pos_y {
+            polylines.push(Polyline {
+                points: vec![Vec3::new(v_min_x, v_max_y, z), Vec3::new(v_max_x, v_max_y, z)],
+                radius: o.line_radius,
+            });
+        }
+
+        // Top/Bottom face fill as parallel lines with overlap
+        let is_bottom_layer = li == 0;
+        let is_top_layer = li + 1 == num_layers;
+        let mut spacing = o.face_fill_spacing.max(0.0);
+        if spacing <= 1e-6 { spacing = 1e-3; }
+        let mut overlap = o.face_overlap.max(0.0);
+        // Avoid absurdly large overhangs
+        let max_ol = 0.25 * side;
+        if overlap > max_ol { overlap = max_ol; }
+
+        // Bottom: lines parallel to Y, sweeping along X
+        if is_bottom_layer && o.perimeter_bottom {
+            let width_x = v_max_x - v_min_x;
+            if spacing >= width_x {
+                // Ensure at least one centered line when spacing exceeds side
+                let x = 0.5 * (v_min_x + v_max_x);
+                polylines.push(Polyline {
+                    points: vec![
+                        Vec3::new(x, v_min_y - overlap, z),
+                        Vec3::new(x, v_max_y + overlap, z),
+                    ],
+                    radius: o.line_radius,
+                });
+            } else {
+                let mut x = v_min_x;
+                while x <= v_max_x + 1e-6 {
+                    polylines.push(Polyline {
+                        points: vec![
+                            Vec3::new(x, v_min_y - overlap, z),
+                            Vec3::new(x, v_max_y + overlap, z),
+                        ],
+                        radius: o.line_radius,
+                    });
+                    x += spacing;
+                }
+            }
+        }
+        // Top: lines parallel to X, sweeping along Y
+        if is_top_layer && o.perimeter_top {
+            let width_y = v_max_y - v_min_y;
+            if spacing >= width_y {
+                // Ensure at least one centered line when spacing exceeds side
+                let y = 0.5 * (v_min_y + v_max_y);
+                polylines.push(Polyline {
+                    points: vec![
+                        Vec3::new(v_min_x - overlap, y, z),
+                        Vec3::new(v_max_x + overlap, y, z),
+                    ],
+                    radius: o.line_radius,
+                });
+            } else {
+                let mut y = v_min_y;
+                while y <= v_max_y + 1e-6 {
+                    polylines.push(Polyline {
+                        points: vec![
+                            Vec3::new(v_min_x - overlap, y, z),
+                            Vec3::new(v_max_x + overlap, y, z),
+                        ],
+                        radius: o.line_radius,
+                    });
+                    y += spacing;
+                }
             }
         }
 

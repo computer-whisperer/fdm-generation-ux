@@ -1,4 +1,5 @@
 use glam::{Mat4, Vec3};
+use std::f32::consts::PI;
 
 // Expose generator system to downstream (binary) crate
 pub mod generators;
@@ -182,6 +183,82 @@ pub struct FDMPath {
 }
 
 impl FDMPath {
+    /// Convert this path into a minimal, slicer-readable G-code string.
+    ///
+    /// Notes/assumptions:
+    /// - Absolute positioning (G90) and absolute extrusion (M82).
+    /// - Units in millimeters (G21).
+    /// - No temperature or fan control (preview-oriented output).
+    /// - Simple per-polyline travel to start, then linear extrusion along segments.
+    /// - Z is taken directly from each FDMLayer; XY are scaled by `settings.mm_per_unit`.
+    /// - Extrusion is computed volumetrically from segment length, `line_width_mm`,
+    ///   and `layer_height_mm`, converted to filament length using `filament_diameter_mm`.
+    pub fn to_gcode(&self, settings: &GcodeSettings) -> String {
+        let mut out = String::new();
+
+        // Header
+        out.push_str("; gcode-mesh preview G-code\n");
+        out.push_str("; Units: mm, Abs pos (G90), Abs extrude (M82)\n");
+        out.push_str(&format!(
+            "; mm_per_unit: {:.6}, line_width: {:.3} mm, layer_height: {:.3} mm, filament_diam: {:.2} mm, flow: {:.3}\n",
+            settings.mm_per_unit, settings.line_width_mm, settings.layer_height_mm, settings.filament_diameter_mm, settings.flow
+        ));
+        out.push_str("G21 ; set units to mm\n");
+        out.push_str("G90 ; absolute positioning\n");
+        out.push_str("M82 ; absolute extrusion\n");
+        out.push_str("G92 E0 ; zero extruder\n");
+        out.push_str("G28 ; home all axes (optional for preview)\n");
+
+        let travel_f = (settings.travel_speed_mm_s.max(1.0)) * 60.0; // mm/min
+        let print_f = (settings.print_speed_mm_s.max(1.0)) * 60.0; // mm/min
+
+        let a_fil = PI * 0.25 * settings.filament_diameter_mm * settings.filament_diameter_mm;
+        let a_bead = settings.line_width_mm * settings.layer_height_mm;
+        let k = if a_fil > 0.0 { (a_bead / a_fil) * settings.flow } else { 0.0 };
+
+        let mut e_abs: f32 = 0.0;
+        let mut current_z: f32 = f32::NAN;
+        let s = settings.mm_per_unit;
+
+        for (li, layer) in self.layers.iter().enumerate() {
+            let z_mm = layer.z * s;
+            if z_mm != current_z {
+                out.push_str(&format!("\n; --- Layer {} at Z={:.3} mm ---\n", li, z_mm));
+                out.push_str(&format!("G0 F{:.0} Z{:.3}\n", travel_f, z_mm));
+                current_z = z_mm;
+            }
+
+            for (pi, pl) in layer.polylines.iter().enumerate() {
+                if pl.points.len() < 2 { continue; }
+                // Travel to start
+                let p0 = pl.points[0];
+                out.push_str(&format!(
+                    "; polyline {} points={} radius={:.4}\n",
+                    pi, pl.points.len(), pl.radius
+                ));
+                out.push_str(&format!("G0 F{:.0} X{:.3} Y{:.3}\n", travel_f, p0.x * s, p0.y * s));
+                // Extrude along subsequent segments
+                out.push_str(&format!("G1 F{:.0}\n", print_f));
+                for w in pl.points.windows(2) {
+                    let a = w[0];
+                    let b = w[1];
+                    let dx = (b.x - a.x) * s;
+                    let dy = (b.y - a.y) * s;
+                    let seg_len = (dx * dx + dy * dy).sqrt();
+                    let e_inc = k * seg_len;
+                    e_abs += e_inc;
+                    out.push_str(&format!("G1 X{:.3} Y{:.3} E{:.5}\n", b.x * s, b.y * s, e_abs));
+                }
+            }
+        }
+
+        // Footer
+        out.push_str("\n; End of print\n");
+        out.push_str("G1 F1800 E0 ; retract to zero (preview)\n");
+        out.push_str("M84 ; disable motors\n");
+
+        out
+    }
     pub fn generate_splines(&self) -> Vec<Spline> {
         let mut out = Vec::new();
         for (li, layer) in self.layers.iter().enumerate() {
@@ -448,4 +525,31 @@ impl Camera {
     }
 
     pub fn view_proj(&self) -> Mat4 { self.proj_matrix() * self.view_matrix() }
+}
+
+// ---------- G-code settings (UX-exposed) ----------
+
+#[derive(Clone, Debug)]
+pub struct GcodeSettings {
+    pub mm_per_unit: f32,          // world-space unit to millimeters scale
+    pub line_width_mm: f32,        // extrusion line width used for volumetric calc
+    pub layer_height_mm: f32,      // layer height used for volumetric calc
+    pub filament_diameter_mm: f32, // input filament diameter
+    pub flow: f32,                 // multiplier (1.0 = 100%)
+    pub travel_speed_mm_s: f32,    // non-extruding move speed
+    pub print_speed_mm_s: f32,     // extruding move speed
+}
+
+impl Default for GcodeSettings {
+    fn default() -> Self {
+        Self {
+            mm_per_unit: 100.0,      // 1.0 scene unit = 100 mm
+            line_width_mm: 0.42,
+            layer_height_mm: 0.20,
+            filament_diameter_mm: 1.75,
+            flow: 1.0,
+            travel_speed_mm_s: 150.0,
+            print_speed_mm_s: 60.0,
+        }
+    }
 }

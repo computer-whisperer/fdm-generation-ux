@@ -29,7 +29,7 @@ use wasm_bindgen::prelude::*;
 use winit::platform::web::{WindowExtWebSys, WindowAttributesExtWebSys};
 
 // Reuse shared types and shader from the library crate to avoid duplication
-use gcode_mesh::{Camera, Spline, SHADER_WGSL};
+use gcode_mesh::{Camera, Spline, SHADER_WGSL, GcodeSettings};
 use gcode_mesh::generators::{GyroidOptions, HollowCubeOptions, generate_gyroid_cube_with, generate_hollow_cube_with};
 
 // Result sent back from the background generator thread
@@ -477,6 +477,14 @@ struct App {
     gyroid_opts: GyroidOptions,
     hollow_opts: HollowCubeOptions,
 
+    // G-code export settings/state
+    gcode_settings: GcodeSettings,
+    last_export_info: Option<String>,
+    #[cfg(target_arch = "wasm32")]
+    export_gcode_open: bool,
+    #[cfg(target_arch = "wasm32")]
+    last_gcode_text: String,
+
     // Background generation plumbing
     auto_regen: bool,
     pending_change: bool,
@@ -679,6 +687,13 @@ impl App {
             generator,
             gyroid_opts,
             hollow_opts,
+            // G-code
+            gcode_settings: GcodeSettings::default(),
+            last_export_info: None,
+            #[cfg(target_arch = "wasm32")]
+            export_gcode_open: false,
+            #[cfg(target_arch = "wasm32")]
+            last_gcode_text: String::new(),
             // Background job state
             auto_regen: true,
             pending_change: true,
@@ -832,14 +847,49 @@ impl App {
             match self.generator {
                 GeneratorKind::Gyroid => {
                     ui.label("Gyroid options");
-                    regen_needed |= ui.add(egui::Slider::new(&mut self.gyroid_opts.side, 0.2..=5.0).text("side")).changed();
+                    regen_needed |= ui.add(egui::Slider::new(&mut self.gyroid_opts.side, 0.2..=50.0).text("side")).changed();
                     regen_needed |= ui.add(egui::Slider::new(&mut self.gyroid_opts.layer_height, 0.01..=0.3).text("layer height")).changed();
-                    regen_needed |= ui.add(egui::Slider::new(&mut self.gyroid_opts.line_radius, 0.001..=0.05).text("line radius")).changed();
+                    regen_needed |= ui.add(egui::Slider::new(&mut self.gyroid_opts.line_radius, 0.001..=0.5).text("line radius")).changed();
                     regen_needed |= ui.add(egui::Slider::new(&mut self.gyroid_opts.density, 0.5..=6.0).text("density")).changed();
                     regen_needed |= ui.add(egui::Slider::new(&mut self.gyroid_opts.iso_level, -1.0..=1.0).text("iso level")).changed();
                     // Optional: resolution for the marching squares grid
                     let mut res = self.gyroid_opts.grid_resolution as u32;
                     if ui.add(egui::Slider::new(&mut res, 16..=256).text("grid res")).changed() { self.gyroid_opts.grid_resolution = res as usize; regen_needed = true; }
+
+                    ui.separator();
+                    ui.collapsing("Exterior cube perimeter", |ui| {
+                        ui.label("Enable per-face perimeter");
+                        let mut any_changed = false;
+                        ui.horizontal(|ui| {
+                            any_changed |= ui.checkbox(&mut self.gyroid_opts.perimeter_bottom, "Bottom (-Z)").changed();
+                            any_changed |= ui.checkbox(&mut self.gyroid_opts.perimeter_top, "Top (+Z)").changed();
+                        });
+                        ui.horizontal(|ui| {
+                            any_changed |= ui.checkbox(&mut self.gyroid_opts.perimeter_neg_x, "-X face").changed();
+                            any_changed |= ui.checkbox(&mut self.gyroid_opts.perimeter_pos_x, "+X face").changed();
+                        });
+                        ui.horizontal(|ui| {
+                            any_changed |= ui.checkbox(&mut self.gyroid_opts.perimeter_neg_y, "-Y face").changed();
+                            any_changed |= ui.checkbox(&mut self.gyroid_opts.perimeter_pos_y, "+Y face").changed();
+                        });
+                        if any_changed { regen_needed = true; }
+
+                        ui.separator();
+                        ui.label("Top/Bottom face fill");
+                        ui.label("When Bottom/Top are enabled, generate parallel lines. Overlap extends lines to intersect side faces.");
+                        let mut changed = false;
+                        // spacing in scene units, clamp to a practical range
+                        let max_spacing = self.gyroid_opts.side.max(0.001);
+                        let mut spacing = self.gyroid_opts.face_fill_spacing;
+                        changed |= ui.add(egui::Slider::new(&mut spacing, 0.001..=max_spacing).logarithmic(true).text("face fill spacing")).changed();
+                        if changed { self.gyroid_opts.face_fill_spacing = spacing; }
+                        // overlap in scene units, max at 25% of side
+                        let mut overlap = self.gyroid_opts.face_overlap;
+                        let max_ol = 0.25 * self.gyroid_opts.side;
+                        changed |= ui.add(egui::Slider::new(&mut overlap, 0.0..=max_ol).text("face overlap")).changed();
+                        if changed { self.gyroid_opts.face_overlap = overlap; }
+                        if changed { regen_needed = true; }
+                    });
                 }
                 GeneratorKind::HollowCube => {
                     ui.label("Hollow cube options");
@@ -885,10 +935,103 @@ impl App {
             ui.add(egui::Slider::new(&mut self.layer_min, 0..=self.layer_max_available).text("min layer"));
             ui.add(egui::Slider::new(&mut self.layer_max, 0..=self.layer_max_available).text("max layer"));
             if self.layer_min > self.layer_max { std::mem::swap(&mut self.layer_min, &mut self.layer_max); }
+
+            ui.separator();
+            ui.collapsing("G-code Settings", |ui| {
+                let s = &mut self.gcode_settings;
+                ui.horizontal(|ui| {
+                    ui.label("Scene scale (mm per unit)");
+                    ui.add(egui::DragValue::new(&mut s.mm_per_unit).speed(1.0).clamp_range(0.01..=10000.0));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Line width (mm)");
+                    ui.add(egui::DragValue::new(&mut s.line_width_mm).speed(0.01).clamp_range(0.05..=2.0));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Layer height (mm)");
+                    ui.add(egui::DragValue::new(&mut s.layer_height_mm).speed(0.01).clamp_range(0.02..=1.0));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Filament diameter (mm)");
+                    ui.add(egui::DragValue::new(&mut s.filament_diameter_mm).speed(0.01).clamp_range(0.5..=3.0));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Flow");
+                    ui.add(egui::DragValue::new(&mut s.flow).speed(0.01).clamp_range(0.1..=2.0));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Travel speed (mm/s)");
+                    ui.add(egui::DragValue::new(&mut s.travel_speed_mm_s).speed(1.0).clamp_range(1.0..=500.0));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Print speed (mm/s)");
+                    ui.add(egui::DragValue::new(&mut s.print_speed_mm_s).speed(1.0).clamp_range(1.0..=300.0));
+                });
+
+                ui.separator();
+                if ui.button("Export G-code").clicked() {
+                    // Build a fresh FDMPath using current generator + options
+                    let path = match self.generator {
+                        GeneratorKind::Gyroid => generate_gyroid_cube_with(&self.gyroid_opts),
+                        GeneratorKind::HollowCube => generate_hollow_cube_with(&self.hollow_opts),
+                    };
+                    let g = path.to_gcode(&self.gcode_settings);
+
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        use std::fs;
+                        use std::path::PathBuf;
+                        let mut p = PathBuf::from("dist");
+                        let _ = fs::create_dir_all(&p);
+                        p.push("preview.gcode");
+                        match fs::write(&p, g.as_bytes()) {
+                            Ok(_) => {
+                                self.last_export_info = Some(format!("Saved: {}", p.display()));
+                            }
+                            Err(e) => {
+                                self.last_export_info = Some(format!("Failed to save: {}", e));
+                            }
+                        }
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        self.last_gcode_text = g;
+                        self.export_gcode_open = true;
+                        self.last_export_info = Some("Generated (copy from modal)".to_string());
+                    }
+                }
+                if let Some(info) = &self.last_export_info {
+                    ui.label(info);
+                }
+            });
         });
 
         // Overlay: axis compass in the bottom-left corner
         self.draw_axis_compass();
+
+        // Web-only: modal with generated G-code for copy/save
+        #[cfg(target_arch = "wasm32")]
+        if self.export_gcode_open {
+            let mut open = self.export_gcode_open;
+            egui::Window::new("Generated G-code")
+                .open(&mut open)
+                .default_size(egui::vec2(600.0, 400.0))
+                .show(&self.egui_ctx, |ui| {
+                    ui.label("Copy the text below and save as .gcode");
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        let editor = egui::TextEdit::multiline(&mut self.last_gcode_text)
+                            .code_editor()
+                            .desired_rows(20)
+                            .lock_focus(true)
+                            .desired_width(f32::INFINITY);
+                        ui.add(editor);
+                    });
+                    if ui.button("Copy to clipboard").clicked() {
+                        ui.output_mut(|o| o.copied_text = self.last_gcode_text.clone());
+                    }
+                });
+            self.export_gcode_open = open;
+        }
     }
 
     fn apply_splines(&mut self, splines: Vec<Spline>) {

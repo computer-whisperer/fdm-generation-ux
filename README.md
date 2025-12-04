@@ -59,3 +59,11 @@ This validates shader compilation and CPU‑side logic without opening a window.
 Notes
 - The web version attaches the winit canvas to `document.body` at startup. The provided `index.html` is minimal; Trunk handles bundling and serving.
 - If you see validation errors from `wgpu` on some platforms, ensure your graphics drivers are up to date and that your browser has WebGPU enabled/allowed.
+
+### Gyroid generator notes
+
+- Exterior cube perimeter can be enabled per face (Bottom/Top/±X/±Y) in the Gyroid options panel.
+- Bottom and Top faces generate parallel line segments with configurable spacing (`face fill spacing`).
+- These lines extend beyond the cube boundary by a configurable `face overlap` so they intersect the side faces when those are enabled.
+- Spacing and overlap are specified in scene units (affected by the global mm-per-unit scale only when exporting G-code).
+- Edge case handling: when spacing is greater than or equal to the cube side, at least one centered line is emitted for that face.
