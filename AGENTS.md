@@ -75,7 +75,16 @@ Backlog (lightweight, non‑binding)
  - Web: verify performance on mobile Safari; add feature flags to reduce grid resolution on constrained devices.
  - Robust cancellation & progress reporting for long regenerations.
 
-Agent Log (append new entries below this line)
+Agent Log (append new entries below this line, cull/summarize old entries when it gets lengthy)
+
+2025‑12‑04 09:28 local — Junie (gpt‑5‑2025‑08‑07)
+ - Goal: Route side perimeters contiguously and emit the bottom‑layer perimeter first for better adhesion.
+ - Changes:
+   - src/generators.rs:
+     - Side perimeters: stitch enabled edges in clockwise order into contiguous polylines; when all four sides are enabled, emit a single closed loop to cover corners cleanly.
+     - Ordering: collect per‑layer paths into groups (infill, side perimeters, face fills) and on layer 0 output side perimeters first, then infill, then face‑fill lines. Other layers keep previous ordering.
+ - Notes: Corners are now connected (no breaks between side edges). Bottom‑layer infill prints after the perimeter for improved first‑layer stick.
+ - Next suggestions: Support multiple perimeter loops (outer walls) with configurable count/spacing; allow choosing bottom/top face fill orientation per layer.
 
 2025‑12‑04 00:42 local — Junie (gpt‑5‑2025‑08‑07)
  - Goal: Add configurable first‑layer height for G‑code output and prevent gyroid infill on solid top/bottom layers when enabled.

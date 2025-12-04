@@ -196,7 +196,11 @@ pub fn generate_gyroid_cube_with(o: &GyroidOptions) -> FDMPath {
             o.iso_level,
         );
 
-        let mut polylines = Vec::new();
+        // We'll collect different classes of polylines separately so we can
+        // control ordering (e.g., perimeter first on first layer).
+        let mut infill_polys: Vec<Polyline> = Vec::new();
+        let mut side_perimeter_polys: Vec<Polyline> = Vec::new();
+        let mut face_fill_polys: Vec<Polyline> = Vec::new();
 
         // Optionally suppress gyroid infill on the very bottom/top layers when
         // solid faces are enabled. This prevents double coverage where solid
@@ -211,7 +215,7 @@ pub fn generate_gyroid_cube_with(o: &GyroidOptions) -> FDMPath {
                 }
                 // Accept both open and closed polylines; drop trivial ones
                 if points.len() >= 2 {
-                    polylines.push(Polyline { points, radius: o.line_radius });
+                    infill_polys.push(Polyline { points, radius: o.line_radius });
                 }
             }
         }
@@ -224,30 +228,47 @@ pub fn generate_gyroid_cube_with(o: &GyroidOptions) -> FDMPath {
         let v_min_y = min_xy;
         let v_max_y = max_xy;
 
-        // Side edges: draw on every layer if enabled
-        if o.perimeter_neg_x {
-            polylines.push(Polyline {
-                points: vec![Vec3::new(v_min_x, v_min_y, z), Vec3::new(v_min_x, v_max_y, z)],
-                radius: o.line_radius,
-            });
-        }
-        if o.perimeter_pos_x {
-            polylines.push(Polyline {
-                points: vec![Vec3::new(v_max_x, v_min_y, z), Vec3::new(v_max_x, v_max_y, z)],
-                radius: o.line_radius,
-            });
-        }
-        if o.perimeter_neg_y {
-            polylines.push(Polyline {
-                points: vec![Vec3::new(v_min_x, v_min_y, z), Vec3::new(v_max_x, v_min_y, z)],
-                radius: o.line_radius,
-            });
-        }
-        if o.perimeter_pos_y {
-            polylines.push(Polyline {
-                points: vec![Vec3::new(v_min_x, v_max_y, z), Vec3::new(v_max_x, v_max_y, z)],
-                radius: o.line_radius,
-            });
+        // Side edges: stitch enabled edges contiguously around the rectangle
+        // in clockwise order so corners are routed without breaks.
+        // Vertices clockwise: v0 (min_x,min_y), v1 (max_x,min_y),
+        // v2 (max_x,max_y), v3 (min_x,max_y)
+        let v0 = Vec3::new(v_min_x, v_min_y, z);
+        let v1 = Vec3::new(v_max_x, v_min_y, z);
+        let v2 = Vec3::new(v_max_x, v_max_y, z);
+        let v3 = Vec3::new(v_min_x, v_max_y, z);
+        // Edge enable flags in clockwise sequence: bottom, right, top, left
+        let edges_enabled = [o.perimeter_neg_y, o.perimeter_pos_x, o.perimeter_pos_y, o.perimeter_neg_x];
+        // Precompute start and end vertices for edges 0..3 (clockwise)
+        let start_vs = [v0, v1, v2, v3];
+        let end_vs =   [v1, v2, v3, v0];
+        let all_false = !edges_enabled.iter().any(|&b| b);
+        if !all_false {
+            // If all four are enabled, emit a single closed loop
+            if edges_enabled.iter().all(|&b| b) {
+                let mut pts = Vec::with_capacity(5);
+                pts.push(start_vs[0]);
+                for e in 0..4 { pts.push(end_vs[e]); }
+                side_perimeter_polys.push(Polyline { points: pts, radius: o.line_radius });
+            } else {
+                // Find groups of consecutive enabled edges in circular array
+                for i in 0..4 {
+                    let prev = (i + 3) % 4;
+                    if edges_enabled[i] && !edges_enabled[prev] {
+                        // Start of a run
+                        let mut len = 0usize;
+                        while edges_enabled[(i + len) % 4] { len += 1; if len == 4 { break; } }
+                        let mut pts = Vec::with_capacity(len + 1);
+                        pts.push(start_vs[i]);
+                        for m in 0..len {
+                            let e = (i + m) % 4;
+                            pts.push(end_vs[e]);
+                        }
+                        if pts.len() >= 2 {
+                            side_perimeter_polys.push(Polyline { points: pts, radius: o.line_radius });
+                        }
+                    }
+                }
+            }
         }
 
         // Top/Bottom face fill as parallel lines with overlap
@@ -265,7 +286,7 @@ pub fn generate_gyroid_cube_with(o: &GyroidOptions) -> FDMPath {
             if spacing >= width_x {
                 // Ensure at least one centered line when spacing exceeds side
                 let x = 0.5 * (v_min_x + v_max_x);
-                polylines.push(Polyline {
+                face_fill_polys.push(Polyline {
                     points: vec![
                         Vec3::new(x, v_min_y - overlap, z),
                         Vec3::new(x, v_max_y + overlap, z),
@@ -275,7 +296,7 @@ pub fn generate_gyroid_cube_with(o: &GyroidOptions) -> FDMPath {
             } else {
                 let mut x = v_min_x;
                 while x <= v_max_x + 1e-6 {
-                    polylines.push(Polyline {
+                    face_fill_polys.push(Polyline {
                         points: vec![
                             Vec3::new(x, v_min_y - overlap, z),
                             Vec3::new(x, v_max_y + overlap, z),
@@ -292,7 +313,7 @@ pub fn generate_gyroid_cube_with(o: &GyroidOptions) -> FDMPath {
             if spacing >= width_y {
                 // Ensure at least one centered line when spacing exceeds side
                 let y = 0.5 * (v_min_y + v_max_y);
-                polylines.push(Polyline {
+                face_fill_polys.push(Polyline {
                     points: vec![
                         Vec3::new(v_min_x - overlap, y, z),
                         Vec3::new(v_max_x + overlap, y, z),
@@ -302,7 +323,7 @@ pub fn generate_gyroid_cube_with(o: &GyroidOptions) -> FDMPath {
             } else {
                 let mut y = v_min_y;
                 while y <= v_max_y + 1e-6 {
-                    polylines.push(Polyline {
+                    face_fill_polys.push(Polyline {
                         points: vec![
                             Vec3::new(v_min_x - overlap, y, z),
                             Vec3::new(v_max_x + overlap, y, z),
@@ -312,6 +333,20 @@ pub fn generate_gyroid_cube_with(o: &GyroidOptions) -> FDMPath {
                     y += spacing;
                 }
             }
+        }
+
+        // Order polylines for this layer:
+        // - On the bottom layer, emit side perimeters first so infill sticks to them.
+        // - Otherwise, preserve previous ordering: infill, then side perimeters, then face fills.
+        let mut polylines: Vec<Polyline> = Vec::new();
+        if is_bottom_layer {
+            polylines.extend(side_perimeter_polys);
+            polylines.extend(infill_polys);
+            polylines.extend(face_fill_polys);
+        } else {
+            polylines.extend(infill_polys);
+            polylines.extend(side_perimeter_polys);
+            polylines.extend(face_fill_polys);
         }
 
         layers.push(FDMLayer { z, polylines });
