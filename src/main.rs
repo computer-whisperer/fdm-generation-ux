@@ -30,7 +30,14 @@ use winit::platform::web::{WindowExtWebSys, WindowAttributesExtWebSys};
 
 // Reuse shared types and shader from the library crate to avoid duplication
 use gcode_mesh::{Camera, Spline, SHADER_WGSL, GcodeSettings};
-use gcode_mesh::generators::{GyroidOptions, HollowCubeOptions, generate_gyroid_cube_with, generate_hollow_cube_with};
+use gcode_mesh::generators::{
+    GyroidOptions,
+    HollowCubeOptions,
+    RandomLinesOptions,
+    generate_gyroid_cube_with,
+    generate_hollow_cube_with,
+    generate_random_lines_cube_with,
+};
 
 // Result sent back from the background generator thread
 #[derive(Debug)]
@@ -52,6 +59,7 @@ struct RegenResult {
 enum GeneratorKind {
     Gyroid,
     HollowCube,
+    RandomLines,
 }
 
 impl GeneratorKind {
@@ -59,6 +67,7 @@ impl GeneratorKind {
         match self {
             GeneratorKind::Gyroid => "Gyroid",
             GeneratorKind::HollowCube => "Hollow cube",
+            GeneratorKind::RandomLines => "Random lines (Poisson)",
         }
     }
 }
@@ -476,6 +485,7 @@ struct App {
     generator: GeneratorKind,
     gyroid_opts: GyroidOptions,
     hollow_opts: HollowCubeOptions,
+    random_opts: RandomLinesOptions,
 
     // G-code export settings/state
     gcode_settings: GcodeSettings,
@@ -647,6 +657,7 @@ impl App {
         gyroid_opts.density = 2.0;
         gyroid_opts.iso_level = 0.0;
         let hollow_opts = HollowCubeOptions::default();
+        let random_opts = RandomLinesOptions::default();
 
         // Channel for regeneration results
         let (regen_tx, regen_rx) = mpsc::channel::<RegenResult>();
@@ -656,7 +667,7 @@ impl App {
 
         let camera = Camera {
             target: Vec3::ZERO,
-            distance: 3.0,
+            distance: 50.0,
             yaw: 0.6,
             pitch: 0.4,
             aspect: size.width as f32 / size.height as f32,
@@ -688,6 +699,7 @@ impl App {
             generator,
             gyroid_opts,
             hollow_opts,
+            random_opts,
             // G-code
             gcode_settings: GcodeSettings::default(),
             last_export_info: None,
@@ -817,7 +829,7 @@ impl App {
                 #[cfg(target_arch = "wasm32")]
                 { self.dbg_input = self.dbg_input.saturating_add(1); }
                 let scroll = match delta { MouseScrollDelta::LineDelta(_, y) => *y, MouseScrollDelta::PixelDelta(p) => p.y as f32 };
-                self.camera.distance = (self.camera.distance * (1.0 - scroll * 0.1)).clamp(0.5, 50.0);
+                self.camera.distance = (self.camera.distance * (1.0 - scroll * 0.1)).clamp(0.5, 200.0);
                 true
             }
             WindowEvent::Resized(size) => {
@@ -845,7 +857,7 @@ impl App {
         egui::SidePanel::left("left").show(&side_ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
             ui.label("Camera");
-            ui.add(egui::Slider::new(&mut self.camera.distance, 0.5..=50.0).text("distance"));
+            ui.add(egui::Slider::new(&mut self.camera.distance, 0.5..=200.0).text("distance"));
             ui.add(egui::Slider::new(&mut self.camera.yaw, -std::f32::consts::PI..=std::f32::consts::PI).text("yaw"));
             ui.add(egui::Slider::new(&mut self.camera.pitch, -1.54..=1.54).text("pitch"));
 
@@ -900,6 +912,7 @@ impl App {
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut self.generator, GeneratorKind::Gyroid, "Gyroid");
                     ui.selectable_value(&mut self.generator, GeneratorKind::HollowCube, "Hollow cube");
+                    ui.selectable_value(&mut self.generator, GeneratorKind::RandomLines, "Random lines (Poisson)");
                 });
             if self.generator != prev_gen { regen_needed = true; }
 
@@ -955,6 +968,67 @@ impl App {
                     regen_needed |= ui.add(egui::Slider::new(&mut self.hollow_opts.side, 0.2..=5.0).text("side")).changed();
                     regen_needed |= ui.add(egui::Slider::new(&mut self.hollow_opts.layer_height, 0.01..=0.3).text("layer height")).changed();
                     regen_needed |= ui.add(egui::Slider::new(&mut self.hollow_opts.line_radius, 0.001..=0.05).text("line radius")).changed();
+                }
+                GeneratorKind::RandomLines => {
+                    ui.label("Random lines (Poisson) options");
+                    ui.label("Rectangular prism size");
+                    regen_needed |= ui.add(egui::Slider::new(&mut self.random_opts.side_x, 0.2..=50.0).text("size X")).changed();
+                    regen_needed |= ui.add(egui::Slider::new(&mut self.random_opts.side_y, 0.2..=50.0).text("size Y")).changed();
+                    regen_needed |= ui.add(egui::Slider::new(&mut self.random_opts.side_z, 0.05..=50.0).text("size Z")).changed();
+                    ui.separator();
+                    regen_needed |= ui.add(egui::Slider::new(&mut self.random_opts.layer_height, 0.01..=0.3).text("layer height")).changed();
+                    regen_needed |= ui.add(egui::Slider::new(&mut self.random_opts.line_radius, 0.001..=0.5).text("line radius")).changed();
+                    // Density: expected lines per 1.0 unit along the injected axis
+                    let mut dens = self.random_opts.density;
+                    if ui.add(egui::Slider::new(&mut dens, 0.1..=400.0).logarithmic(true).text("density (lines/unit)")).changed() {
+                        self.random_opts.density = dens;
+                        regen_needed = true;
+                    }
+                    // Seed (u64)
+                    let mut seed_u64 = self.random_opts.seed;
+                    if ui.add(egui::DragValue::new(&mut seed_u64).clamp_range(0..=u64::MAX).speed(1.0).prefix("seed ")).changed() {
+                        self.random_opts.seed = seed_u64;
+                        regen_needed = true;
+                    }
+
+                    ui.separator();
+                    ui.collapsing("Exterior cube perimeter", |ui| {
+                        ui.label("Enable per-face perimeter");
+                        let mut any_changed = false;
+                        ui.horizontal(|ui| {
+                            any_changed |= ui.checkbox(&mut self.random_opts.perimeter_bottom, "Bottom (-Z)").changed();
+                            any_changed |= ui.checkbox(&mut self.random_opts.perimeter_top, "Top (+Z)").changed();
+                        });
+                        ui.horizontal(|ui| {
+                            any_changed |= ui.checkbox(&mut self.random_opts.perimeter_neg_x, "-X face").changed();
+                            any_changed |= ui.checkbox(&mut self.random_opts.perimeter_pos_x, "+X face").changed();
+                        });
+                        ui.horizontal(|ui| {
+                            any_changed |= ui.checkbox(&mut self.random_opts.perimeter_neg_y, "-Y face").changed();
+                            any_changed |= ui.checkbox(&mut self.random_opts.perimeter_pos_y, "+Y face").changed();
+                        });
+                        any_changed |= ui.checkbox(&mut self.random_opts.alternate_omit_side_walls, "Alternate omit side walls").changed();
+                        if self.random_opts.alternate_omit_side_walls {
+                            ui.small("On X-line layers omit ±X walls; on Y-line layers omit ±Y walls. Infill extends into the omitted region.");
+                        }
+                        if any_changed { regen_needed = true; }
+
+                        ui.separator();
+                        ui.label("Top/Bottom face fill");
+                        ui.label("When Bottom/Top are enabled, generate parallel lines. Overlap extends lines to intersect side faces.");
+                        let mut changed = false;
+                        // spacing
+                        let max_spacing = self.random_opts.side_x.max(self.random_opts.side_y).max(0.001);
+                        let mut spacing = self.random_opts.face_fill_spacing;
+                        changed |= ui.add(egui::Slider::new(&mut spacing, 0.001..=max_spacing).logarithmic(true).text("face fill spacing")).changed();
+                        if changed { self.random_opts.face_fill_spacing = spacing; }
+                        // overlap
+                        let mut overlap = self.random_opts.face_overlap;
+                        let max_ol = 0.25 * self.random_opts.side_x.max(self.random_opts.side_y);
+                        changed |= ui.add(egui::Slider::new(&mut overlap, 0.0..=max_ol).text("face overlap")).changed();
+                        if changed { self.random_opts.face_overlap = overlap; }
+                        if changed { regen_needed = true; }
+                    });
                 }
             }
 
@@ -1109,6 +1183,7 @@ impl App {
                     let path = match self.generator {
                         GeneratorKind::Gyroid => generate_gyroid_cube_with(&self.gyroid_opts),
                         GeneratorKind::HollowCube => generate_hollow_cube_with(&self.hollow_opts),
+                        GeneratorKind::RandomLines => generate_random_lines_cube_with(&self.random_opts),
                     };
                     let g = path.to_gcode(&self.gcode_settings);
 
@@ -1214,6 +1289,7 @@ impl App {
         let generator = self.generator;
         let gyroid_opts = self.gyroid_opts.clone();
         let hollow_opts = self.hollow_opts.clone();
+        let random_opts = self.random_opts.clone();
         let tx = self.regen_tx.clone();
 
         #[cfg(not(target_arch = "wasm32"))]
@@ -1227,6 +1303,7 @@ impl App {
                 let path = match generator {
                     GeneratorKind::Gyroid => generate_gyroid_cube_with(&gyroid_opts),
                     GeneratorKind::HollowCube => generate_hollow_cube_with(&hollow_opts),
+                    GeneratorKind::RandomLines => generate_random_lines_cube_with(&random_opts),
                 };
                 let splines = path.generate_splines();
                 if flag.load(Ordering::Relaxed) { return; }
@@ -1273,6 +1350,7 @@ impl App {
             let path = match generator {
                 GeneratorKind::Gyroid => generate_gyroid_cube_with(&gyroid_opts),
                 GeneratorKind::HollowCube => generate_hollow_cube_with(&hollow_opts),
+                GeneratorKind::RandomLines => generate_random_lines_cube_with(&random_opts),
             };
             let splines = path.generate_splines();
             let _ = tx.send(RegenResult { id, splines });
@@ -1292,6 +1370,7 @@ impl App {
         let path = match self.generator {
             GeneratorKind::Gyroid => generate_gyroid_cube_with(&self.gyroid_opts),
             GeneratorKind::HollowCube => generate_hollow_cube_with(&self.hollow_opts),
+            GeneratorKind::RandomLines => generate_random_lines_cube_with(&self.random_opts),
         };
         let splines = path.generate_splines();
         self.apply_splines(splines);

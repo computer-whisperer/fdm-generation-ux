@@ -77,6 +77,36 @@ Backlog (lightweight, non‑binding)
 
 Agent Log (append new entries below this line, cull/summarize old entries when it gets lengthy)
 
+2025‑12‑04 10:25 local — Junie (gpt‑5‑2025‑08‑07)
+ - Goal: When alternating side walls are omitted on Random lines generator, also extend the remaining perimeter lines by the same overlap so they bond to the wall beneath.
+ - Changes:
+   - src/generators.rs:
+     - After side-perimeter stitching, when `alternate_omit_side_walls` is active, extend the endpoints of non-closed perimeter runs along their span axis by `face_overlap` (clamped). Skips closed loops; respects per-layer orientation (extend along X on X-line layers, along Y on Y-line layers).
+ - Notes: Uses the existing `face_overlap` distance (with 25% side clamp). Build and tests pass (`cargo test`).
+ - Next suggestions: Separate control for side-perimeter overlap vs. top/bottom face overlap; visualize extended endpoints in UI hints.
+
+2025‑12‑04 10:17 local — Junie (gpt‑5‑2025‑08‑07)
+ - Goal: Add option to alternately omit side perimeter walls on the Random lines (Poisson) generator and extend infill into the omitted region.
+ - Changes:
+   - src/generators.rs:
+     - RandomLinesOptions: added `alternate_omit_side_walls` (bool, default false).
+     - In `generate_random_lines_cube_with`: per-layer orientation computed; when enabled, disables ±X edges on X-line layers and ±Y edges on Y-line layers. In those layers, infill segments are extended past the cube bounds by `face_overlap` along their span axis for adhesion to the perimeter below.
+   - src/main.rs:
+     - UI: added checkbox under Random lines → Exterior cube perimeter: “Alternate omit side walls” with a brief hint.
+ - Notes: Uses existing `face_overlap` as the extension distance (clamped); build and tests pass (`cargo test`).
+ - Next suggestions: Separate control for side-wall overlap vs. face fill overlap; allow choosing which orientation (or period N) to omit rather than strictly alternating.
+
+2025‑12‑04 09:53 local — Junie (gpt‑5‑2025‑08‑07)
+ - Goal: New generator — rectangular cube with alternating random straight-line infill using a Poisson process; keep gyroid face/perimeter ordering; independent X/Y/Z sizes; configurable density and seed.
+ - Changes:
+   - src/generators.rs:
+     - Added `RandomLinesOptions` (side_x/side_y/side_z, layer_height, line_radius, density, seed, per‑face perimeter toggles, face fill spacing/overlap).
+     - Implemented `generate_random_lines_cube_with` using a deterministic SplitMix64 RNG and exponential inter‑arrival gaps to sample line positions; alternates orientation per layer (even: X‑span at random Y; odd: Y‑span at random X). Mirrors gyroid’s side‑perimeter stitching and top/bottom face‑fill logic; preserves bottom‑layer ordering (side perimeters → infill → face fills). Added convenience wrapper.
+   - src/main.rs:
+     - Added `GeneratorKind::RandomLines`, state `random_opts`, UI controls (size X/Y/Z, layer height, line radius, density, seed, perimeters, face‑fill spacing/overlap), and generation/export wiring.
+ - Notes: No external RNG deps; SplitMix64 ensures deterministic seeding and WASM compatibility. `cargo test` passes.
+ - Next suggestions: Add min spacing or clip probability to avoid over‑dense layers; optional jitter to avoid exact alignment with face fill; expose multiple perimeter loops and spacing like slicers.
+
 2025‑12‑04 09:28 local — Junie (gpt‑5‑2025‑08‑07)
  - Goal: Route side perimeters contiguously and emit the bottom‑layer perimeter first for better adhesion.
  - Changes:

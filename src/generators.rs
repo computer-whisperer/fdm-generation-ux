@@ -373,6 +373,339 @@ pub fn generate_gyroid_cube(
     generate_gyroid_cube_with(&opts)
 }
 
+// ---------------------- Random Lines (Poisson) Cube ----------------------
+
+#[derive(Clone, Debug)]
+pub struct RandomLinesOptions {
+    pub side_x: f32,
+    pub side_y: f32,
+    pub side_z: f32,
+    pub layer_height: f32,
+    pub line_radius: f32,
+    /// Poisson rate (expected lines per 1.0 unit) along the injection axis.
+    pub density: f32,
+    /// Deterministic seed for RNG.
+    pub seed: u64,
+
+    // Exterior cube perimeter toggles (per face), same semantics as GyroidOptions
+    pub perimeter_bottom: bool, // -Z
+    pub perimeter_top: bool,    // +Z
+    pub perimeter_neg_x: bool,  // x = min
+    pub perimeter_pos_x: bool,  // x = max
+    pub perimeter_neg_y: bool,  // y = min
+    pub perimeter_pos_y: bool,  // y = max
+
+    /// When enabled, alternately omit side walls based on infill orientation:
+    /// - On layers with X-spanning infill lines, omit the Y-spanning walls (±X faces).
+    /// - On layers with Y-spanning infill lines, omit the X-spanning walls (±Y faces).
+    /// In those layers, infill lines will extend slightly into the omitted wall region
+    /// to adhere to the perimeter below.
+    pub alternate_omit_side_walls: bool,
+
+    // Top/Bottom face infill parameters (parallel line fill)
+    pub face_fill_spacing: f32,
+    pub face_overlap: f32,
+}
+
+impl Default for RandomLinesOptions {
+    fn default() -> Self {
+        Self {
+            side_x: 1.0,
+            side_y: 1.0,
+            side_z: 1.0,
+            layer_height: 0.05,
+            line_radius: 0.006,
+            density: 40.0, // lines per scene unit
+            seed: 1,
+            perimeter_bottom: false,
+            perimeter_top: false,
+            perimeter_neg_x: false,
+            perimeter_pos_x: false,
+            perimeter_neg_y: false,
+            perimeter_pos_y: false,
+            alternate_omit_side_walls: false,
+            // defaults related to line_radius above
+            face_fill_spacing: 0.015,
+            face_overlap: 0.003,
+        }
+    }
+}
+
+// Small deterministic RNG (SplitMix64) for WASM-compat and no external deps
+#[derive(Clone, Debug)]
+struct SplitMix64 { state: u64 }
+impl SplitMix64 {
+    fn new(seed: u64) -> Self { Self { state: seed } }
+    fn next_u64(&mut self) -> u64 {
+        let mut z = { self.state = self.state.wrapping_add(0x9E3779B97F4A7C15); self.state };
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+        z ^ (z >> 31)
+    }
+    fn next_f32(&mut self) -> f32 {
+        // Map to (0,1). Use 24 bits mantissa for f32
+        let v = (self.next_u64() >> 40) as u32; // 24 bits
+        ((v as f32) + 0.5) / ((1u32 << 24) as f32)
+    }
+}
+
+/// Generate a rectangular prism with alternating layers of straight-line infill
+/// placed via a 1D Poisson process along the orthogonal axis.
+/// Layer 0: lines span X at random Y positions; Layer 1: span Y at random X; and so on.
+/// Perimeter/face-fill/ordering logic mirrors the gyroid generator.
+pub fn generate_random_lines_cube_with(o: &RandomLinesOptions) -> FDMPath {
+    let half_x = 0.5 * o.side_x;
+    let half_y = 0.5 * o.side_y;
+    let min_x = -half_x;
+    let max_x = half_x;
+    let min_y = -half_y;
+    let max_y = half_y;
+
+    let total_height = o.side_z.max(0.0);
+    let num_layers = (total_height / o.layer_height).round().max(1.0) as usize;
+
+    let mut layers = Vec::with_capacity(num_layers);
+
+    for li in 0..num_layers {
+        let z = li as f32 * o.layer_height;
+        let is_bottom_layer = li == 0;
+        let is_top_layer = li + 1 == num_layers;
+
+        // Collect different classes to control ordering
+        let mut infill_polys: Vec<Polyline> = Vec::new();
+        let mut side_perimeter_polys: Vec<Polyline> = Vec::new();
+        let mut face_fill_polys: Vec<Polyline> = Vec::new();
+
+        // Orientation this layer and side-wall omission logic
+        let is_x_line_layer = (li % 2) == 0; // even: X-spanning infill; odd: Y-spanning infill
+        // Local copy of enabled side edges in clockwise order: bottom(-Y), right(+X), top(+Y), left(-X)
+        let mut edges_enabled = [
+            o.perimeter_neg_y,
+            o.perimeter_pos_x,
+            o.perimeter_pos_y,
+            o.perimeter_neg_x,
+        ];
+        // Side-overlap distance for extending infill into the perimeter region when omitted
+        let mut side_overlap = o.face_overlap.max(0.0);
+        let side_max_ol = 0.25 * o.side_x.max(o.side_y);
+        if side_overlap > side_max_ol { side_overlap = side_max_ol; }
+
+        // When enabled, omit opposing walls for the current orientation
+        let mut extend_x = false;
+        let mut extend_y = false;
+        if o.alternate_omit_side_walls {
+            if is_x_line_layer {
+                // Omit Y-spanning walls: ±X faces (indices 1 and 3)
+                edges_enabled[1] = false; // +X
+                edges_enabled[3] = false; // -X
+                extend_x = true; // extend X-spanning infill into the omitted region
+            } else {
+                // Omit X-spanning walls: ±Y faces (indices 0 and 2)
+                edges_enabled[0] = false; // -Y (bottom edge)
+                edges_enabled[2] = false; // +Y (top edge)
+                extend_y = true; // extend Y-spanning infill into the omitted region
+            }
+        }
+
+        // Infill: alternate orientation by layer index
+        let skip_infill_here = (is_bottom_layer && o.perimeter_bottom) || (is_top_layer && o.perimeter_top);
+        if !skip_infill_here {
+            let lambda = o.density.max(0.0);
+            if lambda > 0.0 {
+                // Mix seed with layer index and orientation
+                let orient_flag = (li as u64) & 1;
+                let seed = o.seed ^ (li as u64).wrapping_mul(0xA0761D6478BD642F) ^ (orient_flag.wrapping_mul(0xE7037ED1A0B428DB));
+                let mut rng = SplitMix64::new(seed);
+                // Exponential inter-arrival gaps: gap ~ Exp(lambda)
+                let exp_gap = |rng: &mut SplitMix64, rate: f32| -> f32 {
+                    let mut u = rng.next_f32();
+                    if u <= 0.0 { u = 1e-7; }
+                    if u >= 1.0 { u = 1.0 - 1e-7; }
+                    -u.ln() / rate
+                };
+
+                if is_x_line_layer {
+                    // Even layers: span X, random Y injection
+                    let mut y = min_y;
+                    // Start at random offset from min
+                    y += exp_gap(&mut rng, lambda);
+                    while y <= max_y + 1e-6 {
+                        let x0 = if extend_x { min_x - side_overlap } else { min_x };
+                        let x1 = if extend_x { max_x + side_overlap } else { max_x };
+                        infill_polys.push(Polyline {
+                            points: vec![Vec3::new(x0, y, z), Vec3::new(x1, y, z)],
+                            radius: o.line_radius,
+                        });
+                        y += exp_gap(&mut rng, lambda);
+                    }
+                } else {
+                    // Odd layers: span Y, random X injection
+                    let mut x = min_x;
+                    x += exp_gap(&mut rng, lambda);
+                    while x <= max_x + 1e-6 {
+                        let y0 = if extend_y { min_y - side_overlap } else { min_y };
+                        let y1 = if extend_y { max_y + side_overlap } else { max_y };
+                        infill_polys.push(Polyline {
+                            points: vec![Vec3::new(x, y0, z), Vec3::new(x, y1, z)],
+                            radius: o.line_radius,
+                        });
+                        x += exp_gap(&mut rng, lambda);
+                    }
+                }
+            }
+        }
+
+        // Side perimeters (clockwise contiguous stitching) — same as gyroid path
+        let v0 = Vec3::new(min_x, min_y, z);
+        let v1 = Vec3::new(max_x, min_y, z);
+        let v2 = Vec3::new(max_x, max_y, z);
+        let v3 = Vec3::new(min_x, max_y, z);
+        let start_vs = [v0, v1, v2, v3];
+        let end_vs = [v1, v2, v3, v0];
+        let all_false = !edges_enabled.iter().any(|&b| b);
+        if !all_false {
+            if edges_enabled.iter().all(|&b| b) {
+                let mut pts = Vec::with_capacity(5);
+                pts.push(start_vs[0]);
+                for e in 0..4 { pts.push(end_vs[e]); }
+                side_perimeter_polys.push(Polyline { points: pts, radius: o.line_radius });
+            } else {
+                for i in 0..4 {
+                    let prev = (i + 3) % 4;
+                    if edges_enabled[i] && !edges_enabled[prev] {
+                        let mut len = 0usize;
+                        while edges_enabled[(i + len) % 4] { len += 1; if len == 4 { break; } }
+                        let mut pts = Vec::with_capacity(len + 1);
+                        pts.push(start_vs[i]);
+                        for m in 0..len {
+                            let e = (i + m) % 4;
+                            pts.push(end_vs[e]);
+                        }
+                        if pts.len() >= 2 { side_perimeter_polys.push(Polyline { points: pts, radius: o.line_radius }); }
+                    }
+                }
+            }
+        }
+
+        // If we're omitting side walls this layer, extend the remaining
+        // perimeter runs by a small amount along their span axis so they
+        // intersect the (now-missing) wall below for adhesion.
+        if o.alternate_omit_side_walls && (extend_x || extend_y) {
+            for poly in &mut side_perimeter_polys {
+                if poly.points.len() < 2 { continue; }
+                let n = poly.points.len();
+                // Skip closed loops
+                let first = poly.points[0];
+                let last = poly.points[n - 1];
+                if (last - first).length() < 1e-6 { continue; }
+
+                // Extend the first endpoint opposite to the first segment direction
+                let d0 = poly.points[1] - poly.points[0];
+                if extend_x && d0.x.abs() >= d0.y.abs() && d0.x.abs() > 1e-9 {
+                    poly.points[0].x -= d0.x.signum() * side_overlap;
+                } else if extend_y && d0.y.abs() >= d0.x.abs() && d0.y.abs() > 1e-9 {
+                    poly.points[0].y -= d0.y.signum() * side_overlap;
+                }
+
+                // Extend the last endpoint along the last segment direction
+                let dn = poly.points[n - 1] - poly.points[n - 2];
+                if extend_x && dn.x.abs() >= dn.y.abs() && dn.x.abs() > 1e-9 {
+                    poly.points[n - 1].x += dn.x.signum() * side_overlap;
+                } else if extend_y && dn.y.abs() >= dn.x.abs() && dn.y.abs() > 1e-9 {
+                    poly.points[n - 1].y += dn.y.signum() * side_overlap;
+                }
+            }
+        }
+
+        // Top/Bottom face fill (parallel lines) — same as gyroid, adapted to rect extents
+        let mut spacing = o.face_fill_spacing.max(0.0);
+        if spacing <= 1e-6 { spacing = 1e-3; }
+        let mut overlap = o.face_overlap.max(0.0);
+        let max_ol = 0.25 * o.side_x.max(o.side_y);
+        if overlap > max_ol { overlap = max_ol; }
+
+        if is_bottom_layer && o.perimeter_bottom {
+            // Lines parallel to Y, sweeping along X
+            let width_x = max_x - min_x;
+            if spacing >= width_x {
+                let x = 0.5 * (min_x + max_x);
+                face_fill_polys.push(Polyline {
+                    points: vec![Vec3::new(x, min_y - overlap, z), Vec3::new(x, max_y + overlap, z)],
+                    radius: o.line_radius,
+                });
+            } else {
+                let mut x = min_x;
+                while x <= max_x + 1e-6 {
+                    face_fill_polys.push(Polyline {
+                        points: vec![Vec3::new(x, min_y - overlap, z), Vec3::new(x, max_y + overlap, z)],
+                        radius: o.line_radius,
+                    });
+                    x += spacing;
+                }
+            }
+        }
+        if is_top_layer && o.perimeter_top {
+            // Lines parallel to X, sweeping along Y
+            let width_y = max_y - min_y;
+            if spacing >= width_y {
+                let y = 0.5 * (min_y + max_y);
+                face_fill_polys.push(Polyline {
+                    points: vec![Vec3::new(min_x - overlap, y, z), Vec3::new(max_x + overlap, y, z)],
+                    radius: o.line_radius,
+                });
+            } else {
+                let mut y = min_y;
+                while y <= max_y + 1e-6 {
+                    face_fill_polys.push(Polyline {
+                        points: vec![Vec3::new(min_x - overlap, y, z), Vec3::new(max_x + overlap, y, z)],
+                        radius: o.line_radius,
+                    });
+                    y += spacing;
+                }
+            }
+        }
+
+        // Ordering: bottom layer => side perimeters first, then infill, then face fills.
+        // Otherwise: infill, side perimeters, face fills (same as gyroid).
+        let mut polylines: Vec<Polyline> = Vec::new();
+        if is_bottom_layer {
+            polylines.extend(side_perimeter_polys);
+            polylines.extend(infill_polys);
+            polylines.extend(face_fill_polys);
+        } else {
+            polylines.extend(infill_polys);
+            polylines.extend(side_perimeter_polys);
+            polylines.extend(face_fill_polys);
+        }
+
+        layers.push(FDMLayer { z, polylines });
+    }
+
+    FDMPath { layers }
+}
+
+pub fn generate_random_lines_cube(
+    side_x: f32,
+    side_y: f32,
+    side_z: f32,
+    layer_height: f32,
+    line_radius: f32,
+    density: f32,
+    seed: u64,
+) -> FDMPath {
+    let opts = RandomLinesOptions {
+        side_x,
+        side_y,
+        side_z,
+        layer_height,
+        line_radius,
+        density,
+        seed,
+        ..Default::default()
+    };
+    generate_random_lines_cube_with(&opts)
+}
+
 // Simple marching-squares implementation for a rectangular grid of samples.
 // The grid is (nx+1) by (ny+1) samples over [min_x,max_x]×[min_y,max_y].
 // Returns a list of open contour polylines; each polyline is Vec<(x, y)>.
