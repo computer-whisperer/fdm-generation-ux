@@ -188,7 +188,8 @@ impl FDMPath {
     /// Notes/assumptions:
     /// - Absolute positioning (G90) and absolute extrusion (M82).
     /// - Units in millimeters (G21).
-    /// - No temperature or fan control (preview-oriented output).
+    /// - Basic temperature control (bed/nozzle) with optional waiting;
+    ///   fan off at start and optional fan on after first layer.
     /// - Simple per-polyline travel to start, then linear extrusion along segments.
     /// - Z is taken directly from each FDMLayer; XY are scaled by `settings.mm_per_unit`.
     /// - Extrusion is computed volumetrically from segment length, `line_width_mm`,
@@ -203,11 +204,100 @@ impl FDMPath {
             "; mm_per_unit: {:.6}, line_width: {:.3} mm, layer_height: {:.3} mm, filament_diam: {:.2} mm, flow: {:.3}\n",
             settings.mm_per_unit, settings.line_width_mm, settings.layer_height_mm, settings.filament_diameter_mm, settings.flow
         ));
-        out.push_str("G21 ; set units to mm\n");
-        out.push_str("G90 ; absolute positioning\n");
-        out.push_str("M82 ; absolute extrusion\n");
-        out.push_str("G92 E0 ; zero extruder\n");
-        out.push_str("G28 ; home all axes (optional for preview)\n");
+        out.push_str(&format!("; xy_offset: X={:.3} mm, Y={:.3} mm\n", settings.x_offset_mm, settings.y_offset_mm));
+
+        // Precompute offsets for header-time calculations
+        let scale = settings.mm_per_unit;
+        let x_off = settings.x_offset_mm;
+        let y_off = settings.y_offset_mm;
+
+        // Emit EXCLUDE_OBJECT_DEFINE with a padded bounding box if geometry exists
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for layer in &self.layers {
+            for pl in &layer.polylines {
+                for p in &pl.points {
+                    let x = p.x * scale + x_off;
+                    let y = p.y * scale + y_off;
+                    if x < min_x { min_x = x; }
+                    if y < min_y { min_y = y; }
+                    if x > max_x { max_x = x; }
+                    if y > max_y { max_y = y; }
+                }
+            }
+        }
+        if min_x.is_finite() && min_y.is_finite() && max_x.is_finite() && max_y.is_finite() {
+            let padding = 0.5 * settings.line_width_mm + 2.0; // bead half-width + safety
+            let x0 = (min_x - padding) as f64;
+            let y0 = (min_y - padding) as f64;
+            let x1 = (max_x + padding) as f64;
+            let y1 = (max_y + padding) as f64;
+            let cx = 0.5 * (x0 + x1);
+            let cy = 0.5 * (y0 + y1);
+            out.push_str(&format!(
+                "EXCLUDE_OBJECT_DEFINE NAME=gcode_mesh_object CENTER={:.6},{:.6} POLYGON=[[{:.2},{:.2}],[{:.2},{:.2}],[{:.2},{:.2}],[{:.2},{:.2}],[{:.2},{:.2}]]\n",
+                cx, cy,
+                x0, y0, x1, y0, x1, y1, x0, y1, x0, y0
+            ));
+        }
+        // Start sequence
+        if settings.klipper_use_macros {
+            // Fan off to start
+            out.push_str("M107\n");
+            // Invoke Klipper start macro with temps as parameters if provided
+            let start_name = settings.klipper_start_macro.trim();
+            if !start_name.is_empty() {
+                let mut line = String::new();
+                line.push_str(start_name);
+                // BED parameter
+                if settings.bed_temp_c > 0.0 {
+                    let key = settings.klipper_bed_param.trim();
+                    if !key.is_empty() {
+                        line.push(' ');
+                        line.push_str(key);
+                        line.push('=');
+                        line.push_str(&format!("{:.0}", settings.bed_temp_c));
+                    }
+                }
+                // HOTEND parameter
+                if settings.nozzle_temp_c > 0.0 {
+                    let key = settings.klipper_hotend_param.trim();
+                    if !key.is_empty() {
+                        line.push(' ');
+                        line.push_str(key);
+                        line.push('=');
+                        line.push_str(&format!("{:.0}", settings.nozzle_temp_c));
+                    }
+                }
+                line.push('\n');
+                out.push_str(&line);
+            }
+
+            // Basic modes after macro (harmless if macro already set them)
+            out.push_str("G21 ; set units to mm\n");
+            out.push_str("G90 ; absolute positioning\n");
+            out.push_str("M82 ; absolute extrusion\n");
+            out.push_str("G92 E0 ; zero extruder\n");
+        } else {
+            // Fan off to start (common across firmware)
+            out.push_str("M107\n");
+            // Temperature setup (firmware-agnostic)
+            if settings.bed_temp_c > 0.0 {
+                out.push_str(&format!("M140 S{:.0} ; set bed temp\n", settings.bed_temp_c));
+                if settings.wait_for_temp { out.push_str(&format!("M190 S{:.0} ; wait for bed\n", settings.bed_temp_c)); }
+            }
+            if settings.nozzle_temp_c > 0.0 {
+                out.push_str(&format!("M104 S{:.0} ; set nozzle temp\n", settings.nozzle_temp_c));
+                if settings.wait_for_temp { out.push_str(&format!("M109 S{:.0} ; wait for nozzle\n", settings.nozzle_temp_c)); }
+            }
+            out.push_str("G21 ; set units to mm\n");
+            out.push_str("G90 ; absolute positioning\n");
+            out.push_str("M82 ; absolute extrusion\n");
+            out.push_str("G92 E0 ; zero extruder\n");
+            out.push_str("G28 ; home all axes (optional for preview)\n");
+        }
 
         let travel_f = (settings.travel_speed_mm_s.max(1.0)) * 60.0; // mm/min
         let print_f = (settings.print_speed_mm_s.max(1.0)) * 60.0; // mm/min
@@ -220,23 +310,56 @@ impl FDMPath {
         let mut current_z: f32 = f32::NAN;
         let s = settings.mm_per_unit;
 
+        // Precompute fan value (0-255) from percent
+        let fan_s = ((settings.fan_percent.clamp(0.0, 100.0) / 100.0) * 255.0).round() as i32;
+
+        // Track Klipper object-exclude start/end around printed geometry
+        let exclude_name = "gcode_mesh_object";
+        let mut exclude_started = false;
+
         for (li, layer) in self.layers.iter().enumerate() {
             let z_mm = layer.z * s;
             if z_mm != current_z {
-                out.push_str(&format!("\n; --- Layer {} at Z={:.3} mm ---\n", li, z_mm));
+                // Slicer-style layer change annotations
+                out.push_str("\n;LAYER_CHANGE\n");
+                out.push_str(&format!(";Z:{:.3}\n", z_mm));
+                out.push_str(&format!(";HEIGHT:{:.3}\n", settings.layer_height_mm));
+                out.push_str(";BEFORE_LAYER_CHANGE\n");
+                // Move to this layer's Z
                 out.push_str(&format!("G0 F{:.0} Z{:.3}\n", travel_f, z_mm));
+                out.push_str(";AFTER_LAYER_CHANGE\n");
+
+                // Optional reset extruder at each layer
+                if settings.reset_e_each_layer {
+                    out.push_str("G92 E0\n");
+                    e_abs = 0.0;
+                }
+
+                // Turn fan on after first layer if configured
+                if li >= 1 {
+                    if fan_s <= 0 { out.push_str("M107\n"); }
+                    else { out.push_str(&format!("M106 S{}\n", fan_s)); }
+                }
+
+                // Friendly comment for readability
+                out.push_str(&format!("; --- Layer {} at Z={:.3} mm ---\n", li, z_mm));
                 current_z = z_mm;
             }
 
             for (pi, pl) in layer.polylines.iter().enumerate() {
                 if pl.points.len() < 2 { continue; }
+                // Emit EXCLUDE_OBJECT_START once, before the first toolpath of the object
+                if !exclude_started {
+                    out.push_str(&format!("EXCLUDE_OBJECT_START NAME={}\n", exclude_name));
+                    exclude_started = true;
+                }
                 // Travel to start
                 let p0 = pl.points[0];
                 out.push_str(&format!(
                     "; polyline {} points={} radius={:.4}\n",
                     pi, pl.points.len(), pl.radius
                 ));
-                out.push_str(&format!("G0 F{:.0} X{:.3} Y{:.3}\n", travel_f, p0.x * s, p0.y * s));
+                out.push_str(&format!("G0 F{:.0} X{:.3} Y{:.3}\n", travel_f, p0.x * s + x_off, p0.y * s + y_off));
                 // Extrude along subsequent segments
                 out.push_str(&format!("G1 F{:.0}\n", print_f));
                 for w in pl.points.windows(2) {
@@ -247,15 +370,30 @@ impl FDMPath {
                     let seg_len = (dx * dx + dy * dy).sqrt();
                     let e_inc = k * seg_len;
                     e_abs += e_inc;
-                    out.push_str(&format!("G1 X{:.3} Y{:.3} E{:.5}\n", b.x * s, b.y * s, e_abs));
+                    out.push_str(&format!("G1 X{:.3} Y{:.3} E{:.5}\n", b.x * s + x_off, b.y * s + y_off, e_abs));
                 }
             }
         }
 
         // Footer
+        if exclude_started {
+            out.push_str(&format!("EXCLUDE_OBJECT_END NAME={}\n", exclude_name));
+        }
         out.push_str("\n; End of print\n");
-        out.push_str("G1 F1800 E0 ; retract to zero (preview)\n");
-        out.push_str("M84 ; disable motors\n");
+        if settings.klipper_use_macros {
+            out.push_str("M107 ; fan off\n");
+            let end_name = settings.klipper_end_macro.trim();
+            if !end_name.is_empty() {
+                out.push_str(end_name);
+                out.push('\n');
+            }
+        } else {
+            out.push_str("G1 F1800 E0 ; retract to zero (preview)\n");
+            out.push_str("M107 ; fan off\n");
+            out.push_str("M104 S0 ; turn off hotend\n");
+            out.push_str("M140 S0 ; turn off bed\n");
+            out.push_str("M84 ; disable motors\n");
+        }
 
         out
     }
@@ -295,207 +433,6 @@ impl FDMPath {
     }
 }
 
-// Simple marching-squares implementation for a rectangular grid of samples.
-//
-// The grid is (nx+1) by (ny+1) samples over [min_x,max_x]×[min_y,max_y].
-// `field` length must be (nx+1)*(ny+1).
-// Returns a list of open contour polylines; each polyline is Vec<(x, y)>.
-fn marching_squares_iso_contours(
-    min_x: f32,
-    max_x: f32,
-    min_y: f32,
-    max_y: f32,
-    nx: usize,
-    ny: usize,
-    field: &[f32],
-    iso: f32,
-) -> Vec<Vec<(f32, f32)>> {
-    fn idx(i: usize, j: usize, nx: usize) -> usize {
-        j * (nx + 1) + i
-    }
-
-    let dx = (max_x - min_x) / nx as f32;
-    let dy = (max_y - min_y) / ny as f32;
-
-    // Linear interpolation along an edge between (x0,y0,v0) and (x1,y1,v1) at iso.
-    fn interp(x0: f32, y0: f32, v0: f32, x1: f32, y1: f32, v1: f32, iso: f32) -> (f32, f32) {
-        let denom = v1 - v0;
-        if denom.abs() < 1e-6 {
-            return ((x0 + x1) * 0.5, (y0 + y1) * 0.5);
-        }
-        let t = (iso - v0) / denom;
-        (x0 + t * (x1 - x0), y0 + t * (y1 - y0))
-    }
-
-    // Collect all small segments first
-    let mut segments: Vec<((f32, f32), (f32, f32))> = Vec::new();
-
-    for j in 0..ny {
-        let y0 = min_y + j as f32 * dy;
-        let y1 = y0 + dy;
-        for i in 0..nx {
-            let x0 = min_x + i as f32 * dx;
-            let x1 = x0 + dx;
-
-            // Corner scalar values:
-            // v0 -- v1
-            // |     |
-            // v3 -- v2
-            let v0 = field[idx(i, j, nx)];
-            let v1 = field[idx(i + 1, j, nx)];
-            let v2 = field[idx(i + 1, j + 1, nx)];
-            let v3 = field[idx(i, j + 1, nx)];
-
-            let s0 = v0 > iso;
-            let s1 = v1 > iso;
-            let s2 = v2 > iso;
-            let s3 = v3 > iso;
-
-            let case_index =
-                (s0 as u8) | ((s1 as u8) << 1) | ((s2 as u8) << 2) | ((s3 as u8) << 3);
-
-            if case_index == 0 || case_index == 0b1111 {
-                continue; // no crossings in this cell
-            }
-
-            // For each of the 4 edges, check if the iso-level is crossed.
-            // Edge numbering:
-            //  e0: v0-v1 (bottom)
-            //  e1: v1-v2 (right)
-            //  e2: v2-v3 (top)
-            //  e3: v3-v0 (left)
-            let mut edge_points: [(f32, f32); 4] = [(0.0, 0.0); 4];
-            let mut edge_used = [false; 4];
-
-            // e0: bottom
-            if (v0 > iso) != (v1 > iso) {
-                edge_points[0] = interp(x0, y0, v0, x1, y0, v1, iso);
-                edge_used[0] = true;
-            }
-            // e1: right
-            if (v1 > iso) != (v2 > iso) {
-                edge_points[1] = interp(x1, y0, v1, x1, y1, v2, iso);
-                edge_used[1] = true;
-            }
-            // e2: top
-            if (v2 > iso) != (v3 > iso) {
-                edge_points[2] = interp(x1, y1, v2, x0, y1, v3, iso);
-                edge_used[2] = true;
-            }
-            // e3: left
-            if (v3 > iso) != (v0 > iso) {
-                edge_points[3] = interp(x0, y1, v3, x0, y0, v0, iso);
-                edge_used[3] = true;
-            }
-
-            // Collect the indices of intersected edges
-            let mut active_edges = Vec::new();
-            for e in 0..4 {
-                if edge_used[e] {
-                    active_edges.push(e);
-                }
-            }
-
-            match active_edges.len() {
-                0 | 1 => {
-                    // Nothing or degenerate; ignore
-                }
-                2 => {
-                    // Simple case: one segment between the two intersection points
-                    let p0 = edge_points[active_edges[0]];
-                    let p1 = edge_points[active_edges[1]];
-                    segments.push((p0, p1));
-                }
-                4 => {
-                    // Ambiguous saddle case (like 0b0101 or 0b1010).
-                    // Use average value at the cell center to choose connectivity.
-                    let xc = 0.5 * (x0 + x1);
-                    let yc = 0.5 * (y0 + y1);
-                    let vc = {
-                        let gx = xc;
-                        let gy = yc;
-                        // Bilinear interpolate from corners (approximate center scalar)
-                        0.25 * (v0 + v1 + v2 + v3) // sufficient heuristic
-                    };
-                    let center_sign = vc > iso;
-
-                    // Standard heuristic:
-                    // If center is inside the same region as v0, connect (e0,e3) and (e1,e2),
-                    // otherwise connect (e0,e1) and (e2,e3).
-                    if center_sign == (v0 > iso) {
-                        segments.push((edge_points[0], edge_points[3]));
-                        segments.push((edge_points[1], edge_points[2]));
-                    } else {
-                        segments.push((edge_points[0], edge_points[1]));
-                        segments.push((edge_points[2], edge_points[3]));
-                    }
-                }
-                _ => {
-                    // Rare/degenerate patterns (numerical issues); ignore.
-                }
-            }
-        }
-    }
-
-    // Stitch segments into polylines by endpoint matching (simple O(n^2) heuristic).
-    // Good enough for visualization; optimize if needed.
-    let mut polylines: Vec<Vec<(f32, f32)>> = Vec::new();
-    let mut used = vec![false; segments.len()];
-
-    for i in 0..segments.len() {
-        if used[i] {
-            continue;
-        }
-        used[i] = true;
-        let (mut a, mut b) = segments[i];
-        let mut line = vec![a, b];
-
-        let mut extended = true;
-        while extended {
-            extended = false;
-            for j in 0..segments.len() {
-                if used[j] {
-                    continue;
-                }
-                let (s0, s1) = segments[j];
-                let eps = 1e-4;
-
-                if dist2(b, s0) < eps * eps {
-                    line.push(s1);
-                    b = s1;
-                    used[j] = true;
-                    extended = true;
-                } else if dist2(b, s1) < eps * eps {
-                    line.push(s0);
-                    b = s0;
-                    used[j] = true;
-                    extended = true;
-                } else if dist2(a, s0) < eps * eps {
-                    line.insert(0, s1);
-                    a = s1;
-                    used[j] = true;
-                    extended = true;
-                } else if dist2(a, s1) < eps * eps {
-                    line.insert(0, s0);
-                    a = s0;
-                    used[j] = true;
-                    extended = true;
-                }
-            }
-        }
-
-        polylines.push(line);
-    }
-
-    polylines
-}
-
-fn dist2(p: (f32, f32), q: (f32, f32)) -> f32 {
-    let dx = p.0 - q.0;
-    let dy = p.1 - q.1;
-    dx * dx + dy * dy
-}
-
 // Orbit camera (math helpers only, UI/IO lives in the bin)
 pub struct Camera {
     pub target: Vec3,
@@ -529,7 +466,8 @@ impl Camera {
 
 // ---------- G-code settings (UX-exposed) ----------
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct GcodeSettings {
     pub mm_per_unit: f32,          // world-space unit to millimeters scale
     pub line_width_mm: f32,        // extrusion line width used for volumetric calc
@@ -538,6 +476,20 @@ pub struct GcodeSettings {
     pub flow: f32,                 // multiplier (1.0 = 100%)
     pub travel_speed_mm_s: f32,    // non-extruding move speed
     pub print_speed_mm_s: f32,     // extruding move speed
+    // XY offset applied to all emitted coordinates (in mm)
+    pub x_offset_mm: f32,
+    pub y_offset_mm: f32,
+    pub nozzle_temp_c: f32,        // nozzle temperature in Celsius (0 to skip)
+    pub bed_temp_c: f32,           // bed temperature in Celsius (0 to skip)
+    pub wait_for_temp: bool,       // use M109/M190 to wait for temps
+    pub fan_percent: f32,          // part cooling fan after first layer (0..=100)
+    pub reset_e_each_layer: bool,  // G92 E0 at each layer change
+    // Klipper macro integration
+    pub klipper_use_macros: bool,  // if true, call start/end macros instead of raw temp/home
+    pub klipper_start_macro: String, // e.g., "PRINT_START"
+    pub klipper_end_macro: String,   // e.g., "PRINT_END"
+    pub klipper_bed_param: String,   // e.g., "BED"
+    pub klipper_hotend_param: String,// e.g., "HOTEND0"
 }
 
 impl Default for GcodeSettings {
@@ -550,6 +502,18 @@ impl Default for GcodeSettings {
             flow: 1.0,
             travel_speed_mm_s: 150.0,
             print_speed_mm_s: 60.0,
+            x_offset_mm: 110.0,
+            y_offset_mm: 110.0,
+            nozzle_temp_c: 200.0,
+            bed_temp_c: 60.0,
+            wait_for_temp: true,
+            fan_percent: 0.0,
+            reset_e_each_layer: false,
+            klipper_use_macros: false,
+            klipper_start_macro: "PRINT_START".to_string(),
+            klipper_end_macro: "PRINT_END".to_string(),
+            klipper_bed_param: "BED".to_string(),
+            klipper_hotend_param: "HOTEND0".to_string(),
         }
     }
 }

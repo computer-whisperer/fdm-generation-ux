@@ -77,6 +77,52 @@ Backlog (lightweight, non‑binding)
 
 Agent Log (append new entries below this line)
 
+2025‑12‑04 00:18 local — Junie (gpt‑5‑2025‑08‑07)
+ - Goal: Add Klipper EXCLUDE_OBJECT_START/EXCLUDE_OBJECT_END markers alongside existing EXCLUDE_OBJECT_DEFINE.
+ - Changes:
+   - lib.rs: In `FDMPath::to_gcode`, emit `EXCLUDE_OBJECT_START NAME=gcode_mesh_object` before the first printed polyline and `EXCLUDE_OBJECT_END NAME=gcode_mesh_object` after all toolpaths. Name matches the earlier `EXCLUDE_OBJECT_DEFINE` for consistency. Logic only emits when geometry exists.
+ - Notes: This wraps the entire object’s print section, enabling Klipper’s object exclusion and region handling together with the DEFINE polygon.
+ - Next suggestions: Option to emit START/END per layer segment for finer exclusion granularity; configurable object name.
+
+2025‑12‑04 00:05 local — Junie (gpt‑5‑2025‑08‑07)
+ - Goal: Add XY offset to G-code and emit EXCLUDE_OBJECT_DEFINE with a padded bounding box at file start for Klipper object exclusion/purge/bed-level regions.
+ - Changes:
+   - lib.rs:
+     - GcodeSettings: added `x_offset_mm` and `y_offset_mm` (default 110.0 each); added `#[serde(default)]` for backward‑compatible settings loads.
+     - FDMPath::to_gcode: now prints `; xy_offset: ...` in header; computes global XY bounding box in mm after scale+offset and emits `EXCLUDE_OBJECT_DEFINE NAME=gcode_mesh_object CENTER=.. POLYGON=[[x0,y0],[x1,y0],[x1,y1],[x0,y1],[x0,y0]]` with padding = `0.5*line_width_mm + 2.0` mm; applies XY offsets to all emitted `G0/G1` XY coordinates.
+   - main.rs: G‑code Settings UI exposes “X offset (mm)” and “Y offset (mm)” fields under Scene scale. Persistence works via existing serde.
+ - Notes: Offsets default to 110/110 to place the object near the bed center. The EXCLUDE_OBJECT_DEFINE polygon is axis‑aligned and padded for safety.
+ - Next suggestions: make bbox padding configurable; optionally emit EXCLUDE_OBJECT_START/END around object regions per layer; consider preset offsets per bed size.
+
+2025‑12‑03 23:46 local — Junie (gpt‑5‑2025‑08‑07)
+ - Goal: Add a scrollbar to the left UI panel and implement saving/loading of G‑code settings.
+ - Changes:
+   - Cargo.toml: added serde + serde_json, enabled web-sys Storage for WASM.
+   - lib.rs: derive Serialize/Deserialize for `GcodeSettings`.
+   - main.rs:
+     - Wrapped left `egui::SidePanel` content in a vertical `egui::ScrollArea` so it scrolls when tall.
+     - Added persistence: native writes `dist/gcode_settings.json`; web stores in `localStorage` under key `gcode_settings`.
+     - Auto-load settings on startup; added UI buttons under G-code Settings: Save, Load, Reset to Defaults; small status line shows result.
+ - Notes: Build/tests pass (`cargo test`). Web path compiles; localStorage used for persistence on WASM.
+ - Next suggestions: add auto-save on change toggle; include generator options in the saved profile; allow multiple named presets.
+
+2025‑12‑03 23:38 local — Junie (gpt‑5‑2025‑08‑07)
+ - Goal: Add Klipper start/end macros behind an enable switch for real‑printer testing.
+ - Changes:
+   - lib.rs: extended `GcodeSettings` with Klipper options: `klipper_use_macros` (bool), `klipper_start_macro`, `klipper_end_macro`, `klipper_bed_param`, `klipper_hotend_param` (with sensible defaults). Updated `FDMPath::to_gcode` to branch: when enabled, emit `<START_MACRO> <BED>=<temp> <HOTEND>=<temp>` at header and `<END_MACRO>` at footer; skip raw M140/M190/M104/M109/G28 in macro mode; still emit G21/G90/M82/G92 for safety. See src/lib.rs (header/footer blocks).
+   - main.rs UI: added controls under G‑code Settings — checkbox to enable macros and text fields for macro names/param keys; includes an example hint. See src/main.rs around the G-code panel.
+ - Notes: Example matches snippet: `PRINT_START BED=85 HOTEND0=250` and `PRINT_END`. With macros off, legacy temp/home and shutdown codes remain.
+ - Suggested next steps: allow templated start/end gcode with placeholders; add first‑layer overrides (speed/fan/temps).
+
+2025‑12‑03 23:32 local — Junie (gpt‑5‑2025‑08‑07)
+ - Goal: Align generated G-code with real printer needs based on demo_snippet.gcode; add temperature control, layer declarations, and minor quality-of-life commands.
+ - Changes:
+   - lib.rs: enhanced `FDMPath::to_gcode` to emit M107, M140/M190 (bed), M104/M109 (nozzle), slicer-style `;LAYER_CHANGE` + `;Z:`/`;HEIGHT:`/`BEFORE/AFTER_LAYER_CHANGE`, optional per-layer `G92 E0`, and fan control after first layer; improved footer with M104 S0/M140 S0. See src/lib.rs:186–301.
+   - lib.rs: extended `GcodeSettings` with `nozzle_temp_c`, `bed_temp_c`, `wait_for_temp`, `fan_percent`, `reset_e_each_layer` and defaults. See src/lib.rs:532–605.
+   - main.rs UI: exposed new G-code settings (temps, wait, fan %, per-layer E reset). See src/main.rs:971–989.
+ - Notes: Defaults are conservative (200°C nozzle, 60°C bed, wait enabled, fan 0% after first layer, no per-layer E reset). The output now mirrors key structure from slicers (layer markers) while staying firmware-agnostic.
+ - Suggested next steps: optionally add configurable start/end gcode templates; support first-layer overrides (speed/fan/temps); consider Klipper macros (PRINT_START/END) as optional toggle.
+
 2025‑12‑03 22:10 local — Junie (gpt‑5‑2025‑08‑07)
  - Goal: establish AGENTS.md for coordination; capture a current snapshot and index of key files.
  - Changes: added this AGENTS.md with project overview, index, backlog, and usage guidelines for future agents.

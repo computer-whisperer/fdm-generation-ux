@@ -480,6 +480,7 @@ struct App {
     // G-code export settings/state
     gcode_settings: GcodeSettings,
     last_export_info: Option<String>,
+    last_settings_info: Option<String>,
     #[cfg(target_arch = "wasm32")]
     export_gcode_open: bool,
     #[cfg(target_arch = "wasm32")]
@@ -664,7 +665,7 @@ impl App {
             zfar: 100.0,
         };
 
-        Ok(Self {
+        let mut app = Self {
             window,
             surface,
             device: Arc::new(device),
@@ -690,6 +691,7 @@ impl App {
             // G-code
             gcode_settings: GcodeSettings::default(),
             last_export_info: None,
+            last_settings_info: None,
             #[cfg(target_arch = "wasm32")]
             export_gcode_open: false,
             #[cfg(target_arch = "wasm32")]
@@ -712,7 +714,63 @@ impl App {
             dbg_redraw: 0,
             #[cfg(target_arch = "wasm32")]
             dbg_input: 0,
-        })
+        };
+
+        // Try to auto-load saved G-code settings
+        if let Err(msg) = app.load_gcode_settings() {
+            app.last_settings_info = Some(format!("Settings load skipped: {}", msg));
+        } else {
+            app.last_settings_info = Some("Settings loaded".to_string());
+            app.pending_change = true;
+        }
+
+        Ok(app)
+    }
+
+    // ---------- Settings persistence ----------
+    #[cfg(not(target_arch = "wasm32"))]
+    fn settings_path() -> std::path::PathBuf {
+        use std::path::PathBuf;
+        let mut p = PathBuf::from("dist");
+        p.push("gcode_settings.json");
+        p
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn save_gcode_settings(&self) -> Result<(), String> {
+        use std::fs;
+        let path = Self::settings_path();
+        if let Some(parent) = path.parent() { let _ = fs::create_dir_all(parent); }
+        let json = serde_json::to_string_pretty(&self.gcode_settings).map_err(|e| e.to_string())?;
+        fs::write(&path, json.as_bytes()).map_err(|e| e.to_string())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn load_gcode_settings(&mut self) -> Result<(), String> {
+        use std::fs;
+        let path = Self::settings_path();
+        let data = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+        let s: GcodeSettings = serde_json::from_str(&data).map_err(|e| e.to_string())?;
+        self.gcode_settings = s;
+        Ok(())
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn save_gcode_settings(&self) -> Result<(), String> {
+        let win = web_sys::window().ok_or("no window")?;
+        let storage = win.local_storage().map_err(|_| "localStorage error")?.ok_or("localStorage unavailable")?;
+        let json = serde_json::to_string_pretty(&self.gcode_settings).map_err(|e| e.to_string())?;
+        storage.set_item("gcode_settings", &json).map_err(|_| "set_item failed".to_string())
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn load_gcode_settings(&mut self) -> Result<(), String> {
+        let win = web_sys::window().ok_or("no window")?;
+        let storage = win.local_storage().map_err(|_| "localStorage error")?.ok_or("localStorage unavailable")?;
+        let Some(json) = storage.get_item("gcode_settings").map_err(|_| "get_item failed")? else { return Err("no saved settings".to_string()); };
+        let s: GcodeSettings = serde_json::from_str(&json).map_err(|e| e.to_string())?;
+        self.gcode_settings = s;
+        Ok(())
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -785,6 +843,7 @@ impl App {
         });
         let side_ctx = self.egui_ctx.clone();
         egui::SidePanel::left("left").show(&side_ctx, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
             ui.label("Camera");
             ui.add(egui::Slider::new(&mut self.camera.distance, 0.5..=50.0).text("distance"));
             ui.add(egui::Slider::new(&mut self.camera.yaw, -std::f32::consts::PI..=std::f32::consts::PI).text("yaw"));
@@ -944,6 +1003,14 @@ impl App {
                     ui.add(egui::DragValue::new(&mut s.mm_per_unit).speed(1.0).clamp_range(0.01..=10000.0));
                 });
                 ui.horizontal(|ui| {
+                    ui.label("X offset (mm)");
+                    ui.add(egui::DragValue::new(&mut s.x_offset_mm).speed(1.0).clamp_range(-1000.0..=1000.0));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Y offset (mm)");
+                    ui.add(egui::DragValue::new(&mut s.y_offset_mm).speed(1.0).clamp_range(-1000.0..=1000.0));
+                });
+                ui.horizontal(|ui| {
                     ui.label("Line width (mm)");
                     ui.add(egui::DragValue::new(&mut s.line_width_mm).speed(0.01).clamp_range(0.05..=2.0));
                 });
@@ -967,6 +1034,70 @@ impl App {
                     ui.label("Print speed (mm/s)");
                     ui.add(egui::DragValue::new(&mut s.print_speed_mm_s).speed(1.0).clamp_range(1.0..=300.0));
                 });
+
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label("Nozzle temp (°C)");
+                    ui.add(egui::DragValue::new(&mut s.nozzle_temp_c).speed(1.0).clamp_range(0.0..=320.0));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Bed temp (°C)");
+                    ui.add(egui::DragValue::new(&mut s.bed_temp_c).speed(1.0).clamp_range(0.0..=130.0));
+                });
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut s.wait_for_temp, "Wait for temps (M190/M109)");
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Fan after first layer (%)");
+                    ui.add(egui::Slider::new(&mut s.fan_percent, 0.0..=100.0));
+                });
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut s.reset_e_each_layer, "Reset E at each layer (G92)");
+                });
+
+                ui.separator();
+                ui.checkbox(&mut s.klipper_use_macros, "Use Klipper macros (start/end)");
+                if s.klipper_use_macros {
+                    ui.horizontal(|ui| {
+                        ui.label("Start macro");
+                        ui.add(egui::TextEdit::singleline(&mut s.klipper_start_macro).desired_width(140.0));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("End macro");
+                        ui.add(egui::TextEdit::singleline(&mut s.klipper_end_macro).desired_width(140.0));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Bed param key");
+                        ui.add(egui::TextEdit::singleline(&mut s.klipper_bed_param).desired_width(120.0));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Hotend param key");
+                        ui.add(egui::TextEdit::singleline(&mut s.klipper_hotend_param).desired_width(120.0));
+                    });
+                    ui.small("Example: PRINT_START BED=85 HOTEND0=250 — make sure names match your macros.");
+                }
+
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Save settings").clicked() {
+                        match self.save_gcode_settings() {
+                            Ok(()) => { self.last_settings_info = Some("Settings saved".to_string()); }
+                            Err(e) => { self.last_settings_info = Some(format!("Save failed: {}", e)); }
+                        }
+                    }
+                    if ui.button("Load settings").clicked() {
+                        match self.load_gcode_settings() {
+                            Ok(()) => { self.last_settings_info = Some("Settings loaded".to_string()); self.pending_change = true; }
+                            Err(e) => { self.last_settings_info = Some(format!("Load failed: {}", e)); }
+                        }
+                    }
+                    if ui.button("Reset defaults").clicked() {
+                        self.gcode_settings = GcodeSettings::default();
+                        self.last_settings_info = Some("Settings reset to defaults".to_string());
+                        self.pending_change = true;
+                    }
+                });
+                if let Some(msg) = &self.last_settings_info { ui.small(msg); }
 
                 ui.separator();
                 if ui.button("Export G-code").clicked() {
@@ -1003,8 +1134,9 @@ impl App {
                 if let Some(info) = &self.last_export_info {
                     ui.label(info);
                 }
-            });
-        });
+            }); // end G-code Settings collapsing
+            }); // end ScrollArea
+        }); // end SidePanel
 
         // Overlay: axis compass in the bottom-left corner
         self.draw_axis_compass();
