@@ -16,6 +16,11 @@ use winit::event::{ElementState, Event, MouseButton, MouseScrollDelta, WindowEve
 use winit::event_loop::EventLoop;
 use winit::event_loop::ControlFlow;
 use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, Sender};
+#[cfg(not(target_arch = "wasm32"))]
+use std::thread;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicBool, Ordering};
 use winit::window::Window;
 
 #[cfg(target_arch = "wasm32")]
@@ -25,9 +30,38 @@ use winit::platform::web::{WindowExtWebSys, WindowAttributesExtWebSys};
 
 // Reuse shared types and shader from the library crate to avoid duplication
 use gcode_mesh::{Camera, Spline, SHADER_WGSL};
-use gcode_mesh::FDMPath;
+use gcode_mesh::generators::{GyroidOptions, HollowCubeOptions, generate_gyroid_cube_with, generate_hollow_cube_with};
+
+// Result sent back from the background generator thread
+#[derive(Debug)]
+struct RegenResult {
+    id: u64,
+    // On native, we do GPU upload off the main thread and return GPU buffers.
+    // On wasm (no threads), we return CPU splines and upload on the main thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    gpu_splines: Vec<GpuSpline>,
+    #[cfg(not(target_arch = "wasm32"))]
+    layer_max_available: u32,
+    #[cfg(target_arch = "wasm32")]
+    splines: Vec<Spline>,
+}
 
 // Note: The renderer and app logic live in this binary; math/data and shader live in the lib.
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum GeneratorKind {
+    Gyroid,
+    HollowCube,
+}
+
+impl GeneratorKind {
+    fn display_name(&self) -> &'static str {
+        match self {
+            GeneratorKind::Gyroid => "Gyroid",
+            GeneratorKind::HollowCube => "Hollow cube",
+        }
+    }
+}
 
 // Vertex for the unit quad used for billboarding tubes (4 corners)
 #[repr(C)]
@@ -95,6 +129,7 @@ impl DepthTexture {
     }
 }
 
+#[derive(Debug)]
 struct GpuSpline {
     instance_buffer: wgpu::Buffer,
     instance_count: u32,
@@ -415,8 +450,8 @@ impl Renderer3D {
 struct App {
     window: Arc<Window>,
     surface: wgpu::Surface<'static>,
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+    device: Arc<wgpu::Device>,
+    queue: Arc<wgpu::Queue>,
     config: wgpu::SurfaceConfiguration,
 
     egui_ctx: EguiContext,
@@ -436,6 +471,22 @@ struct App {
     layer_max_available: u32,
     last_cursor_pos: Option<Vec2>,
     mouse_down: bool,
+
+    // Generator state
+    generator: GeneratorKind,
+    gyroid_opts: GyroidOptions,
+    hollow_opts: HollowCubeOptions,
+
+    // Background generation plumbing
+    auto_regen: bool,
+    pending_change: bool,
+    regen_busy: bool,
+    next_job_id: u64,
+    active_job_id: Option<u64>,
+    regen_tx: Sender<RegenResult>,
+    regen_rx: Receiver<RegenResult>,
+    #[cfg(not(target_arch = "wasm32"))]
+    cancel_flag: Option<Arc<AtomicBool>>,
 
     #[cfg(target_arch = "wasm32")]
     dbg_last_log: Instant,
@@ -577,23 +628,22 @@ impl App {
         // 3D renderer
         let mut renderer3d = Renderer3D::new(&device, &config);
 
-        // Build layered FDM-style demo geometry: hollow cube
-        let side = 1.0;
-        let layer_height = 0.05;
-        let line_radius = 0.006;
-        let density = 2.0;    // try 1.5–3.0 to tune appearance
-        let iso_level = 0.0;
+        // Default to Gyroid generator with previous constants
+        let generator = GeneratorKind::Gyroid;
+        let mut gyroid_opts = GyroidOptions::default();
+        // Match previous constants
+        gyroid_opts.side = 1.0;
+        gyroid_opts.layer_height = 0.05;
+        gyroid_opts.line_radius = 0.006;
+        gyroid_opts.density = 2.0;
+        gyroid_opts.iso_level = 0.0;
+        let hollow_opts = HollowCubeOptions::default();
 
-        let path = FDMPath::generate_gyroid_cube(
-            side,
-            layer_height,
-            line_radius,
-            density,
-            iso_level,
-        );
-        let splines = path.generate_splines();
-        renderer3d.upload_splines(&device, &splines);
-        let layer_max_available = splines.iter().map(|s| s.layer_index).max().unwrap_or(0);
+        // Channel for regeneration results
+        let (regen_tx, regen_rx) = mpsc::channel::<RegenResult>();
+
+        // No initial synchronous generation; start with an empty scene.
+        let layer_max_available = 0u32;
 
         let camera = Camera {
             target: Vec3::ZERO,
@@ -609,8 +659,8 @@ impl App {
         Ok(Self {
             window,
             surface,
-            device,
-            queue,
+            device: Arc::new(device),
+            queue: Arc::new(queue),
             config,
             egui_ctx,
             egui_winit,
@@ -626,6 +676,19 @@ impl App {
             layer_max_available,
             last_cursor_pos: None,
             mouse_down: false,
+            generator,
+            gyroid_opts,
+            hollow_opts,
+            // Background job state
+            auto_regen: true,
+            pending_change: true,
+            regen_busy: false,
+            next_job_id: 1,
+            active_job_id: None,
+            regen_tx,
+            regen_rx,
+            #[cfg(not(target_arch = "wasm32"))]
+            cancel_flag: None,
             #[cfg(target_arch = "wasm32")]
             dbg_last_log: Instant::now(),
             #[cfg(target_arch = "wasm32")]
@@ -701,10 +764,12 @@ impl App {
     }
 
     fn ui(&mut self) {
-        egui::TopBottomPanel::top("top").show(&self.egui_ctx, |ui| {
+        let top_ctx = self.egui_ctx.clone();
+        egui::TopBottomPanel::top("top").show(&top_ctx, |ui| {
             ui.heading("gcode-mesh: 3D Spline Demo");
         });
-        egui::SidePanel::left("left").show(&self.egui_ctx, |ui| {
+        let side_ctx = self.egui_ctx.clone();
+        egui::SidePanel::left("left").show(&side_ctx, |ui| {
             ui.label("Camera");
             ui.add(egui::Slider::new(&mut self.camera.distance, 0.5..=50.0).text("distance"));
             ui.add(egui::Slider::new(&mut self.camera.yaw, -std::f32::consts::PI..=std::f32::consts::PI).text("yaw"));
@@ -741,6 +806,78 @@ impl App {
             }
 
             ui.separator();
+            ui.label("Generator");
+            let mut regen_needed = false;
+
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.auto_regen, "Auto-regenerate");
+                let btn_label = if self.regen_busy { "Generate (restart)" } else { "Generate" };
+                let btn_enabled = self.pending_change || self.regen_busy;
+                let clicked = ui.add_enabled(btn_enabled, egui::Button::new(btn_label)).clicked();
+                if clicked {
+                    if self.regen_busy { self.cancel_job(); }
+                    self.start_job();
+                }
+            });
+
+            let prev_gen = self.generator;
+            egui::ComboBox::from_label("type")
+                .selected_text(self.generator.display_name())
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.generator, GeneratorKind::Gyroid, "Gyroid");
+                    ui.selectable_value(&mut self.generator, GeneratorKind::HollowCube, "Hollow cube");
+                });
+            if self.generator != prev_gen { regen_needed = true; }
+
+            match self.generator {
+                GeneratorKind::Gyroid => {
+                    ui.label("Gyroid options");
+                    regen_needed |= ui.add(egui::Slider::new(&mut self.gyroid_opts.side, 0.2..=5.0).text("side")).changed();
+                    regen_needed |= ui.add(egui::Slider::new(&mut self.gyroid_opts.layer_height, 0.01..=0.3).text("layer height")).changed();
+                    regen_needed |= ui.add(egui::Slider::new(&mut self.gyroid_opts.line_radius, 0.001..=0.05).text("line radius")).changed();
+                    regen_needed |= ui.add(egui::Slider::new(&mut self.gyroid_opts.density, 0.5..=6.0).text("density")).changed();
+                    regen_needed |= ui.add(egui::Slider::new(&mut self.gyroid_opts.iso_level, -1.0..=1.0).text("iso level")).changed();
+                    // Optional: resolution for the marching squares grid
+                    let mut res = self.gyroid_opts.grid_resolution as u32;
+                    if ui.add(egui::Slider::new(&mut res, 16..=256).text("grid res")).changed() { self.gyroid_opts.grid_resolution = res as usize; regen_needed = true; }
+                }
+                GeneratorKind::HollowCube => {
+                    ui.label("Hollow cube options");
+                    regen_needed |= ui.add(egui::Slider::new(&mut self.hollow_opts.side, 0.2..=5.0).text("side")).changed();
+                    regen_needed |= ui.add(egui::Slider::new(&mut self.hollow_opts.layer_height, 0.01..=0.3).text("layer height")).changed();
+                    regen_needed |= ui.add(egui::Slider::new(&mut self.hollow_opts.line_radius, 0.001..=0.05).text("line radius")).changed();
+                }
+            }
+
+            if regen_needed {
+                if self.auto_regen {
+                    // Debounce: if a job is in flight, just mark pending and let the
+                    // frame loop kick off a fresh job once the current one finishes.
+                    if self.regen_busy {
+                        self.pending_change = true;
+                    } else {
+                        self.start_job();
+                    }
+                } else {
+                    self.pending_change = true;
+                }
+            }
+
+            // Regenerating status area
+            if self.regen_busy {
+                ui.separator();
+                egui::ScrollArea::vertical().max_height(100.0).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new());
+                        ui.label("Regenerating…");
+                    });
+                });
+                if ui.button("Cancel").clicked() {
+                    self.cancel_job();
+                }
+            }
+
+            ui.separator();
             ui.label("Layers");
             // Ensure range is valid when max available changed externally
             if self.layer_max > self.layer_max_available { self.layer_max = self.layer_max_available; }
@@ -752,6 +889,133 @@ impl App {
 
         // Overlay: axis compass in the bottom-left corner
         self.draw_axis_compass();
+    }
+
+    fn apply_splines(&mut self, splines: Vec<Spline>) {
+        // Preserve user intent: if sliders were at extremes, keep them at new extremes
+        let was_min_at_low = self.layer_min == 0;
+        let was_max_at_high = self.layer_max == self.layer_max_available;
+
+        self.renderer3d.upload_splines(&self.device, &splines);
+        self.layer_max_available = splines.iter().map(|s| s.layer_index).max().unwrap_or(0);
+
+        if was_min_at_low { self.layer_min = 0; }
+        if was_max_at_high { self.layer_max = self.layer_max_available; }
+
+        // Final clamping to ensure a valid range
+        if self.layer_max > self.layer_max_available { self.layer_max = self.layer_max_available; }
+        if self.layer_min > self.layer_max { self.layer_min = self.layer_max; }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn apply_gpu_splines(&mut self, gpu_splines: Vec<GpuSpline>, layer_max_available: u32) {
+        // Preserve user intent: if sliders were at extremes, keep them at new extremes
+        let was_min_at_low = self.layer_min == 0;
+        let was_max_at_high = self.layer_max == self.layer_max_available;
+
+        self.renderer3d.splines = gpu_splines;
+        self.layer_max_available = layer_max_available;
+
+        if was_min_at_low { self.layer_min = 0; }
+        if was_max_at_high { self.layer_max = self.layer_max_available; }
+
+        // Final clamping to ensure a valid range
+        if self.layer_max > self.layer_max_available { self.layer_max = self.layer_max_available; }
+        if self.layer_min > self.layer_max { self.layer_min = self.layer_max; }
+    }
+
+    fn start_job(&mut self) {
+        let id = self.next_job_id;
+        self.next_job_id = self.next_job_id.wrapping_add(1);
+        self.active_job_id = Some(id);
+        self.pending_change = false;
+        self.regen_busy = true;
+
+        // Snapshot inputs
+        let generator = self.generator;
+        let gyroid_opts = self.gyroid_opts.clone();
+        let hollow_opts = self.hollow_opts.clone();
+        let tx = self.regen_tx.clone();
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let flag = Arc::new(AtomicBool::new(false));
+            self.cancel_flag = Some(flag.clone());
+            let tx_upload = tx.clone();
+            let device = self.device.clone();
+            thread::spawn(move || {
+                // 1) Generate geometry on background thread
+                let path = match generator {
+                    GeneratorKind::Gyroid => generate_gyroid_cube_with(&gyroid_opts),
+                    GeneratorKind::HollowCube => generate_hollow_cube_with(&hollow_opts),
+                };
+                let splines = path.generate_splines();
+                if flag.load(Ordering::Relaxed) { return; }
+
+                // 2) Convert to GPU buffers off the main thread
+                //    Build per-spline instance buffers. Keep memory traffic off the UI thread.
+                let mut gpu_splines: Vec<GpuSpline> = Vec::with_capacity(splines.len());
+                let mut layer_max_available = 0u32;
+                for s in &splines {
+                    layer_max_available = layer_max_available.max(s.layer_index);
+                    if s.points.len() < 2 { continue; }
+                    let mut instances: Vec<SegmentInstance> = Vec::with_capacity(s.points.len());
+                    // segments
+                    for i in 0..(s.points.len() - 1) {
+                        let p0 = s.points[i];
+                        let p1 = s.points[i + 1];
+                        instances.push(SegmentInstance { p0: p0.to_array(), p1: p1.to_array(), radius: s.radius, color: [0.1, 0.8, 1.0] });
+                    }
+                    // Optional loop closure for near-circular paths
+                    if (s.points[0] - *s.points.last().unwrap()).length() < s.radius * 10.0 {
+                        let p0 = *s.points.last().unwrap();
+                        let p1 = s.points[0];
+                        instances.push(SegmentInstance { p0: p0.to_array(), p1: p1.to_array(), radius: s.radius, color: [0.1, 0.8, 1.0] });
+                    }
+                    if instances.is_empty() { continue; }
+                    if flag.load(Ordering::Relaxed) { return; }
+
+                    let instance_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("instances"),
+                        contents: bytemuck::cast_slice(&instances),
+                        usage: wgpu::BufferUsages::VERTEX,
+                    });
+                    gpu_splines.push(GpuSpline { instance_buffer, instance_count: instances.len() as u32, layer_index: s.layer_index });
+                }
+
+                if flag.load(Ordering::Relaxed) { return; }
+                let _ = tx_upload.send(RegenResult { id, gpu_splines, layer_max_available });
+            });
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            // Synchronous fallback on web: send CPU splines, upload on main thread
+            let path = match generator {
+                GeneratorKind::Gyroid => generate_gyroid_cube_with(&gyroid_opts),
+                GeneratorKind::HollowCube => generate_hollow_cube_with(&hollow_opts),
+            };
+            let splines = path.generate_splines();
+            let _ = tx.send(RegenResult { id, splines });
+        }
+    }
+
+    fn cancel_job(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(flag) = &self.cancel_flag { flag.store(true, Ordering::Relaxed); }
+        self.active_job_id = None;
+        self.regen_busy = false;
+        self.pending_change = false;
+    }
+
+    fn regenerate_and_upload(&mut self) {
+        // Legacy synchronous path (avoid using in normal flow)
+        let path = match self.generator {
+            GeneratorKind::Gyroid => generate_gyroid_cube_with(&self.gyroid_opts),
+            GeneratorKind::HollowCube => generate_hollow_cube_with(&self.hollow_opts),
+        };
+        let splines = path.generate_splines();
+        self.apply_splines(splines);
     }
 
     fn draw_axis_compass(&self) {
@@ -847,6 +1111,35 @@ impl App {
         let raw_input = self.egui_winit.take_egui_input(&self.window);
         self.egui_ctx.begin_frame(raw_input);
         self.ui();
+        // Drain background generation results non-blocking
+        while let Ok(msg) = self.regen_rx.try_recv() {
+            if let Some(active_id) = self.active_job_id {
+                println!("Received regen result for job {}", active_id);
+                if msg.id == active_id {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        self.apply_gpu_splines(msg.gpu_splines, msg.layer_max_available);
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        self.apply_splines(msg.splines);
+                    }
+                    self.active_job_id = None;
+                    self.regen_busy = false;
+                    // Do NOT clear pending_change here; if parameters changed during the job
+                    // and auto_regen is enabled, we'll kick a fresh job below.
+                    #[cfg(not(target_arch = "wasm32"))]
+                    { self.cancel_flag = None; }
+                } else {
+                    // Stale result, drop
+                }
+            }
+        }
+        // If auto-regeneration is enabled and a change was queued while a job was
+        // running, start a fresh job now that we're idle.
+        if self.auto_regen && self.pending_change && !self.regen_busy {
+            self.start_job();
+        }
         let full_output = self.egui_ctx.end_frame();
         let paint_jobs = self.egui_ctx.tessellate(full_output.shapes, self.egui_ctx.pixels_per_point());
 
