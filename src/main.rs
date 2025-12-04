@@ -1156,6 +1156,45 @@ impl App {
                 }
 
                 ui.separator();
+                ui.collapsing("Travel & Retraction", |ui| {
+                    ui.checkbox(&mut s.enable_retractions, "Enable retractions on travels");
+                    if s.enable_retractions {
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut s.use_firmware_retract, "Use firmware retract (G10/G11)");
+                        });
+                        if !s.use_firmware_retract {
+                            ui.horizontal(|ui| {
+                                ui.label("Retract (mm)");
+                                ui.add(egui::DragValue::new(&mut s.retract_mm).speed(0.05).clamp_range(0.0..=10.0));
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Unretract extra (mm)");
+                                ui.add(egui::DragValue::new(&mut s.unretract_extra_mm).speed(0.05).clamp_range(0.0..=2.0));
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Retract speed (mm/s)");
+                                ui.add(egui::DragValue::new(&mut s.retract_speed_mm_s).speed(1.0).clamp_range(1.0..=200.0));
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Unretract speed (mm/s)");
+                                ui.add(egui::DragValue::new(&mut s.unretract_speed_mm_s).speed(1.0).clamp_range(1.0..=200.0));
+                            });
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label("Z hop (mm)");
+                            ui.add(egui::DragValue::new(&mut s.z_hop_mm).speed(0.05).clamp_range(0.0..=2.0));
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Z hop speed (mm/s)");
+                            ui.add(egui::DragValue::new(&mut s.z_hop_speed_mm_s).speed(1.0).clamp_range(1.0..=200.0));
+                        });
+                    }
+                });
+
+                ui.separator();
+                ui.checkbox(&mut s.nearest_neighbor_ordering, "Nearest-neighbor path ordering (allow path reversal)");
+
+                ui.separator();
                 ui.horizontal(|ui| {
                     if ui.button("Save settings").clicked() {
                         match self.save_gcode_settings() {

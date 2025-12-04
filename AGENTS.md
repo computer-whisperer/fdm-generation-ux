@@ -77,6 +77,17 @@ Backlog (lightweight, non‑binding)
 
 Agent Log (append new entries below this line, cull/summarize old entries when it gets lengthy)
 
+2025‑12‑04 11:19 local — Junie (gpt‑5‑2025‑08‑07)
+ - Goal: Add retractions, un‑retractions, lift (Z‑hop) moves on travels, and nearest‑neighbor sequencing with path reversal to the G‑code generator.
+ - Changes:
+   - src/lib.rs:
+     - GcodeSettings: added travel/retraction/order fields (enable_retractions, use_firmware_retract, retract_mm, unretract_extra_mm, retract/unretract speeds, z_hop_mm, z_hop_speed_mm_s, nearest_neighbor_ordering) with defaults.
+     - FDMPath::to_gcode: optional greedy nearest‑neighbor ordering per layer that may reverse paths; emits G10/G11 (or absolute‑E based) retract/unretract and optional Z‑hop around non‑extruding travels; keeps E accounting consistent with absolute mode and per‑layer G92.
+   - src/main.rs:
+     - UI: new “Travel & Retraction” collapsing section (controls for retraction/zhop), and a checkbox for “Nearest‑neighbor path ordering (allow path reversal)”.
+ - Notes: All new features are gated off by default to preserve prior output; firmware retracts (G10/G11) optional. Tests pass (`cargo test`).
+ - Next suggestions: Add keep‑alive minimum travel distance threshold for retracts; support coast/wipe; expose ordering scope (within feature groups only); optional combing to avoid crossing perimeters.
+
 2025‑12‑04 10:25 local — Junie (gpt‑5‑2025‑08‑07)
  - Goal: When alternating side walls are omitted on Random lines generator, also extend the remaining perimeter lines by the same overlap so they bond to the wall beneath.
  - Changes:

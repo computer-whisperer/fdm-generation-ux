@@ -316,6 +316,19 @@ impl FDMPath {
         let exclude_name = "gcode_mesh_object";
         let mut exclude_started = false;
 
+        // Track last XY (in mm) for exact travel comparisons/emission
+        let mut last_xy_mm: Option<(f32, f32)> = None;
+        // Track last XY in world units for nearest-neighbor ordering math
+        let mut last_xy_world: Option<(f32, f32)> = None;
+        // Retraction state
+        let mut is_retracted = false;
+        // Precompute speeds
+        let retract_f = (settings.retract_speed_mm_s.max(1.0)) * 60.0;
+        let unretract_f = (settings.unretract_speed_mm_s.max(1.0)) * 60.0;
+        let zhop = settings.z_hop_mm.max(0.0);
+        let zhop_f = (settings.z_hop_speed_mm_s.max(1.0)) * 60.0;
+        let use_retracts = settings.enable_retractions;
+
         for (li, layer) in self.layers.iter().enumerate() {
             // Per-layer Z output: first layer uses configured first_layer_height, subsequent
             // layers increment by regular layer_height from there.
@@ -357,32 +370,158 @@ impl FDMPath {
             let a_bead = settings.line_width_mm * this_layer_h;
             let k = if a_fil > 0.0 { (a_bead / a_fil) * settings.flow } else { 0.0 };
 
-            for (pi, pl) in layer.polylines.iter().enumerate() {
+            // Build path ordering (optionally nearest-neighbor with reversal)
+            let n_paths = layer.polylines.len();
+            if n_paths == 0 { continue; }
+            let mut used = vec![false; n_paths];
+            let mut order: Vec<(usize, bool)> = Vec::with_capacity(n_paths); // (index, reversed)
+            let mut cur_pos_world = last_xy_world; // seed with last endpoint from previous layer if available
+            if settings.nearest_neighbor_ordering {
+                for _ in 0..n_paths {
+                    // pick next unused by nearest endpoint to cur_pos (or the first unused if cur_pos is None)
+                    let mut best: Option<(usize, bool, f32)> = None; // (idx, rev, dist)
+                    for (i, pl) in layer.polylines.iter().enumerate() {
+                        if used[i] || pl.points.len() < 2 { continue; }
+                        let start = pl.points.first().unwrap();
+                        let end = pl.points.last().unwrap();
+                        if let Some((cx, cy)) = cur_pos_world {
+                            let d_start = ((start.x - cx)*(start.x - cx) + (start.y - cy)*(start.y - cy)).sqrt();
+                            let d_end = ((end.x - cx)*(end.x - cx) + (end.y - cy)*(end.y - cy)).sqrt();
+                            // choose closer end; rev=true means we will enter from end and go backwards
+                            let (rev, d) = if d_end < d_start { (true, d_end) } else { (false, d_start) };
+                            match best {
+                                None => best = Some((i, rev, d)),
+                                Some((_, _, bd)) => if d < bd { best = Some((i, rev, d)); },
+                            }
+                        } else {
+                            // No current position: prefer lower index to keep determinism
+                            match best {
+                                None => best = Some((i, false, 0.0)),
+                                Some(_) => {}
+                            }
+                        }
+                    }
+                    if let Some((bi, rev, _)) = best {
+                        used[bi] = true;
+                        // Update cur_pos to the exit point of this path
+                        let pl = &layer.polylines[bi];
+                        let (ex, ey) = if rev {
+                            let ept = pl.points.first().unwrap();
+                            (ept.x, ept.y)
+                        } else {
+                            let ept = pl.points.last().unwrap();
+                            (ept.x, ept.y)
+                        };
+                        order.push((bi, rev));
+                        cur_pos_world = Some((ex, ey));
+                    } else {
+                        break; // no more usable
+                    }
+                }
+            } else {
+                for i in 0..n_paths { order.push((i, false)); }
+            }
+
+            let mut layer_had_extrusion = false;
+
+            for (ord_idx, (pi, rev)) in order.into_iter().enumerate() {
+                let pl = &layer.polylines[pi];
                 if pl.points.len() < 2 { continue; }
                 // Emit EXCLUDE_OBJECT_START once, before the first toolpath of the object
                 if !exclude_started {
                     out.push_str(&format!("EXCLUDE_OBJECT_START NAME={}\n", exclude_name));
                     exclude_started = true;
                 }
-                // Travel to start
-                let p0 = pl.points[0];
+
+                // Determine start and end points considering reversal
+                let (start_pt, end_pt) = if rev {
+                    (*pl.points.last().unwrap(), *pl.points.first().unwrap())
+                } else {
+                    (pl.points[0], *pl.points.last().unwrap())
+                };
+
+                // Travel to start (with optional retract and Z-hop)
+                let start_x = start_pt.x * s + x_off;
+                let start_y = start_pt.y * s + y_off;
+                let need_travel = match last_xy_mm { Some((lx, ly)) => ((start_x - lx).abs() + (start_y - ly).abs()) > 1e-6, None => true };
                 out.push_str(&format!(
-                    "; polyline {} points={} radius={:.4}\n",
-                    pi, pl.points.len(), pl.radius
+                    "; polyline {} (ord #{}) points={} radius={:.4}{}\n",
+                    pi, ord_idx, pl.points.len(), pl.radius, if rev { " (reversed)" } else { "" }
                 ));
-                out.push_str(&format!("G0 F{:.0} X{:.3} Y{:.3}\n", travel_f, p0.x * s + x_off, p0.y * s + y_off));
+                if need_travel {
+                    if use_retracts && layer_had_extrusion && !is_retracted {
+                        if settings.use_firmware_retract { out.push_str("G10 ; retract\n"); }
+                        else {
+                            let new_e = e_abs - settings.retract_mm.max(0.0);
+                            out.push_str(&format!("G1 F{:.0} E{:.5}\n", retract_f, new_e));
+                            e_abs = new_e;
+                        }
+                        is_retracted = true;
+                    }
+                    if zhop > 0.0 {
+                        out.push_str(&format!("G0 F{:.0} Z{:.3}\n", zhop_f, current_z + zhop));
+                    }
+                    out.push_str(&format!("G0 F{:.0} X{:.3} Y{:.3}\n", travel_f, start_x, start_y));
+                    if zhop > 0.0 {
+                        out.push_str(&format!("G0 F{:.0} Z{:.3}\n", zhop_f, current_z));
+                    }
+                } else {
+                    // Ensure we are exactly at start XY
+                    out.push_str(&format!("G0 F{:.0} X{:.3} Y{:.3}\n", travel_f, start_x, start_y));
+                }
+
+                // Unretract just before printing
+                if use_retracts && is_retracted {
+                    if settings.use_firmware_retract { out.push_str("G11 ; unretract\n"); }
+                    else {
+                        let new_e = e_abs + settings.retract_mm.max(0.0) + settings.unretract_extra_mm.max(0.0);
+                        out.push_str(&format!("G1 F{:.0} E{:.5}\n", unretract_f, new_e));
+                        e_abs = new_e;
+                    }
+                    is_retracted = false;
+                }
+
                 // Extrude along subsequent segments
                 out.push_str(&format!("G1 F{:.0}\n", print_f));
-                for w in pl.points.windows(2) {
-                    let a = w[0];
-                    let b = w[1];
-                    let dx = (b.x - a.x) * s;
-                    let dy = (b.y - a.y) * s;
-                    let seg_len = (dx * dx + dy * dy).sqrt();
-                    let e_inc = k * seg_len;
-                    e_abs += e_inc;
-                    out.push_str(&format!("G1 X{:.3} Y{:.3} E{:.5}\n", b.x * s + x_off, b.y * s + y_off, e_abs));
+                if rev {
+                    for w in pl.points.iter().rev().collect::<Vec<_>>().windows(2) {
+                        let a = *w[0];
+                        let b = *w[1];
+                        let dx = (b.x - a.x) * s;
+                        let dy = (b.y - a.y) * s;
+                        let seg_len = (dx * dx + dy * dy).sqrt();
+                        let e_inc = k * seg_len;
+                        e_abs += e_inc;
+                        out.push_str(&format!("G1 X{:.3} Y{:.3} E{:.5}\n", b.x * s + x_off, b.y * s + y_off, e_abs));
+                    }
+                } else {
+                    for w in pl.points.windows(2) {
+                        let a = w[0];
+                        let b = w[1];
+                        let dx = (b.x - a.x) * s;
+                        let dy = (b.y - a.y) * s;
+                        let seg_len = (dx * dx + dy * dy).sqrt();
+                        let e_inc = k * seg_len;
+                        e_abs += e_inc;
+                        out.push_str(&format!("G1 X{:.3} Y{:.3} E{:.5}\n", b.x * s + x_off, b.y * s + y_off, e_abs));
+                    }
                 }
+
+                // Update last XY to end point
+                last_xy_mm = Some((end_pt.x * s + x_off, end_pt.y * s + y_off));
+                last_xy_world = Some((end_pt.x, end_pt.y));
+                layer_had_extrusion = true;
+            }
+
+            // Retract at end of layer before Z move (if any next layer)
+            if use_retracts && layer_had_extrusion && !is_retracted {
+                if settings.use_firmware_retract { out.push_str("G10 ; retract\n"); }
+                else {
+                    let new_e = e_abs - settings.retract_mm.max(0.0);
+                    out.push_str(&format!("G1 F{:.0} E{:.5}\n", retract_f, new_e));
+                    e_abs = new_e;
+                }
+                is_retracted = true;
             }
         }
 
@@ -399,7 +538,9 @@ impl FDMPath {
                 out.push('\n');
             }
         } else {
-            out.push_str("G1 F1800 E0 ; retract to zero (preview)\n");
+            if !settings.enable_retractions {
+                out.push_str("G1 F1800 E0 ; retract to zero (preview)\n");
+            }
             out.push_str("M107 ; fan off\n");
             out.push_str("M104 S0 ; turn off hotend\n");
             out.push_str("M140 S0 ; turn off bed\n");
@@ -502,6 +643,16 @@ pub struct GcodeSettings {
     pub klipper_end_macro: String,   // e.g., "PRINT_END"
     pub klipper_bed_param: String,   // e.g., "BED"
     pub klipper_hotend_param: String,// e.g., "HOTEND0"
+    // Travel/retraction and ordering
+    pub enable_retractions: bool,     // gate for retraction and z-hop on travels
+    pub use_firmware_retract: bool,   // if true, emit G10/G11; else use E-based absolute retractions
+    pub retract_mm: f32,              // retract distance (mm of filament)
+    pub unretract_extra_mm: f32,      // extra prime on unretract (mm)
+    pub retract_speed_mm_s: f32,      // retract speed (mm/s)
+    pub unretract_speed_mm_s: f32,    // unretract speed (mm/s)
+    pub z_hop_mm: f32,                // lift move amount during travels (mm)
+    pub z_hop_speed_mm_s: f32,        // z-hop speed (mm/s)
+    pub nearest_neighbor_ordering: bool, // greedily order paths by nearest start, allowing reversal
 }
 
 impl Default for GcodeSettings {
@@ -527,6 +678,15 @@ impl Default for GcodeSettings {
             klipper_end_macro: "PRINT_END".to_string(),
             klipper_bed_param: "BED".to_string(),
             klipper_hotend_param: "HOTEND0".to_string(),
+            enable_retractions: false,
+            use_firmware_retract: false,
+            retract_mm: 0.6,
+            unretract_extra_mm: 0.0,
+            retract_speed_mm_s: 35.0,
+            unretract_speed_mm_s: 30.0,
+            z_hop_mm: 0.0,
+            z_hop_speed_mm_s: 15.0,
+            nearest_neighbor_ordering: false,
         }
     }
 }
