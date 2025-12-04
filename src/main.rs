@@ -1019,6 +1019,10 @@ impl App {
                     ui.add(egui::DragValue::new(&mut s.layer_height_mm).speed(0.01).clamp_range(0.02..=1.0));
                 });
                 ui.horizontal(|ui| {
+                    ui.label("First layer height (mm)");
+                    ui.add(egui::DragValue::new(&mut s.first_layer_height_mm).speed(0.01).clamp_range(0.02..=1.0));
+                });
+                ui.horizontal(|ui| {
                     ui.label("Filament diameter (mm)");
                     ui.add(egui::DragValue::new(&mut s.filament_diameter_mm).speed(0.01).clamp_range(0.5..=3.0));
                 });

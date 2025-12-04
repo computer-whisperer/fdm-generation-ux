@@ -77,6 +77,29 @@ Backlog (lightweight, non‑binding)
 
 Agent Log (append new entries below this line)
 
+2025‑12‑04 00:42 local — Junie (gpt‑5‑2025‑08‑07)
+ - Goal: Add configurable first‑layer height for G‑code output and prevent gyroid infill on solid top/bottom layers when enabled.
+ - Changes:
+   - src/lib.rs:
+     - GcodeSettings: added `first_layer_height_mm` (default 0.24) with serde default.
+     - `FDMPath::to_gcode`: layer 0 uses `first_layer_height_mm` for Z and `;HEIGHT`; subsequent layers increment from there using `layer_height_mm`. Extrusion area `line_width * layer_height` now uses the per‑layer height (first vs others).
+     - Header prints `; first_layer_height: …` alongside existing fields.
+   - src/main.rs:
+     - G‑code Settings UI: added “First layer height (mm)” control next to “Layer height (mm)”. Persistence works via existing serde/localStorage.
+   - src/generators.rs:
+     - In `generate_gyroid_cube_with`, skip adding gyroid iso‑contours for the bottom layer when `perimeter_bottom` is enabled, and for the top layer when `perimeter_top` is enabled. Top/bottom face fills (parallel lines) remain.
+ - Notes: This avoids double coverage on solid faces and aligns first‑layer Z/flow with real slicer behavior.
+ - Next suggestions: Expose number of solid top/bottom layers (not just booleans), and add first‑layer overrides for speed/fan/temps.
+
+2025‑12‑04 00:33 local — Junie (gpt‑5‑2025‑08‑07)
+ - Goal: Fix gyroid generator producing many tiny, position‑sorted segments; ensure continuous, ordered polylines for G‑code and rendering.
+ - Changes:
+   - src/generators.rs:
+     - Rewrote `marching_squares_iso_contours` to collect all cell segments, quantize endpoints, build adjacency, and stitch globally into long polylines (open chains and closed loops). Dedups successive points and drops degenerate paths. See function end (~lines 442–578).
+     - In `generate_gyroid_cube_with`, accept closed loops from contours and avoid filtering that dropped them.
+ - Notes: G‑code emission (`FDMPath::to_gcode`) already preserves polyline order; no sorting occurs there. With stitched contours, emitted toolpaths become long continuous sweeps instead of tiny segments.
+ - Next suggestions: Add unit tests asserting contour continuity (e.g., average vertices per polyline above a threshold) for default gyroid settings; optionally add curve resampling/smoothing to reduce vertices while preserving shape.
+
 2025‑12‑04 00:18 local — Junie (gpt‑5‑2025‑08‑07)
  - Goal: Add Klipper EXCLUDE_OBJECT_START/EXCLUDE_OBJECT_END markers alongside existing EXCLUDE_OBJECT_DEFINE.
  - Changes:

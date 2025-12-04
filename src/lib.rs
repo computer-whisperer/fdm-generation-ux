@@ -204,6 +204,7 @@ impl FDMPath {
             "; mm_per_unit: {:.6}, line_width: {:.3} mm, layer_height: {:.3} mm, filament_diam: {:.2} mm, flow: {:.3}\n",
             settings.mm_per_unit, settings.line_width_mm, settings.layer_height_mm, settings.filament_diameter_mm, settings.flow
         ));
+        out.push_str(&format!("; first_layer_height: {:.3} mm\n", settings.first_layer_height_mm));
         out.push_str(&format!("; xy_offset: X={:.3} mm, Y={:.3} mm\n", settings.x_offset_mm, settings.y_offset_mm));
 
         // Precompute offsets for header-time calculations
@@ -303,8 +304,6 @@ impl FDMPath {
         let print_f = (settings.print_speed_mm_s.max(1.0)) * 60.0; // mm/min
 
         let a_fil = PI * 0.25 * settings.filament_diameter_mm * settings.filament_diameter_mm;
-        let a_bead = settings.line_width_mm * settings.layer_height_mm;
-        let k = if a_fil > 0.0 { (a_bead / a_fil) * settings.flow } else { 0.0 };
 
         let mut e_abs: f32 = 0.0;
         let mut current_z: f32 = f32::NAN;
@@ -318,12 +317,19 @@ impl FDMPath {
         let mut exclude_started = false;
 
         for (li, layer) in self.layers.iter().enumerate() {
-            let z_mm = layer.z * s;
+            // Per-layer Z output: first layer uses configured first_layer_height, subsequent
+            // layers increment by regular layer_height from there.
+            let z_mm = if li == 0 {
+                settings.first_layer_height_mm
+            } else {
+                settings.first_layer_height_mm + (li as f32) * settings.layer_height_mm
+            };
             if z_mm != current_z {
                 // Slicer-style layer change annotations
                 out.push_str("\n;LAYER_CHANGE\n");
                 out.push_str(&format!(";Z:{:.3}\n", z_mm));
-                out.push_str(&format!(";HEIGHT:{:.3}\n", settings.layer_height_mm));
+                let this_layer_h = if li == 0 { settings.first_layer_height_mm } else { settings.layer_height_mm };
+                out.push_str(&format!(";HEIGHT:{:.3}\n", this_layer_h));
                 out.push_str(";BEFORE_LAYER_CHANGE\n");
                 // Move to this layer's Z
                 out.push_str(&format!("G0 F{:.0} Z{:.3}\n", travel_f, z_mm));
@@ -345,6 +351,11 @@ impl FDMPath {
                 out.push_str(&format!("; --- Layer {} at Z={:.3} mm ---\n", li, z_mm));
                 current_z = z_mm;
             }
+
+            // Extrusion scale for this layer depends on its height
+            let this_layer_h = if li == 0 { settings.first_layer_height_mm } else { settings.layer_height_mm };
+            let a_bead = settings.line_width_mm * this_layer_h;
+            let k = if a_fil > 0.0 { (a_bead / a_fil) * settings.flow } else { 0.0 };
 
             for (pi, pl) in layer.polylines.iter().enumerate() {
                 if pl.points.len() < 2 { continue; }
@@ -472,6 +483,7 @@ pub struct GcodeSettings {
     pub mm_per_unit: f32,          // world-space unit to millimeters scale
     pub line_width_mm: f32,        // extrusion line width used for volumetric calc
     pub layer_height_mm: f32,      // layer height used for volumetric calc
+    pub first_layer_height_mm: f32, // first layer height (mm), used for Z0 and extrusion
     pub filament_diameter_mm: f32, // input filament diameter
     pub flow: f32,                 // multiplier (1.0 = 100%)
     pub travel_speed_mm_s: f32,    // non-extruding move speed
@@ -498,6 +510,7 @@ impl Default for GcodeSettings {
             mm_per_unit: 100.0,      // 1.0 scene unit = 100 mm
             line_width_mm: 0.42,
             layer_height_mm: 0.20,
+            first_layer_height_mm: 0.24,
             filament_diameter_mm: 1.75,
             flow: 1.0,
             travel_speed_mm_s: 150.0,

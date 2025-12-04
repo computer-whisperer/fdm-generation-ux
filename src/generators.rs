@@ -166,6 +166,8 @@ pub fn generate_gyroid_cube_with(o: &GyroidOptions) -> FDMPath {
 
     for li in 0..num_layers {
         let z = li as f32 * o.layer_height;
+        let is_bottom_layer = li == 0;
+        let is_top_layer = li + 1 == num_layers;
 
         // Sample gyroid scalar field on a 2D grid at this z.
         // We lay samples at grid node positions.
@@ -196,17 +198,21 @@ pub fn generate_gyroid_cube_with(o: &GyroidOptions) -> FDMPath {
 
         let mut polylines = Vec::new();
 
-        for contour in contours {
-            if contour.len() < 2 {
-                continue;
-            }
-            let mut points = Vec::with_capacity(contour.len());
-            for (x, y) in contour {
-                points.push(Vec3::new(x, y, z));
-            }
-            // Skip nearly degenerate polylines
-            if points.first() != points.last() && points.len() >= 2 {
-                polylines.push(Polyline { points, radius: o.line_radius });
+        // Optionally suppress gyroid infill on the very bottom/top layers when
+        // solid faces are enabled. This prevents double coverage where solid
+        // face fill is already generated.
+        let skip_gyroid_here = (is_bottom_layer && o.perimeter_bottom) || (is_top_layer && o.perimeter_top);
+        if !skip_gyroid_here {
+            for contour in contours {
+                if contour.len() < 2 { continue; }
+                let mut points = Vec::with_capacity(contour.len());
+                for (x, y) in contour {
+                    points.push(Vec3::new(x, y, z));
+                }
+                // Accept both open and closed polylines; drop trivial ones
+                if points.len() >= 2 {
+                    polylines.push(Polyline { points, radius: o.line_radius });
+                }
             }
         }
 
@@ -245,8 +251,7 @@ pub fn generate_gyroid_cube_with(o: &GyroidOptions) -> FDMPath {
         }
 
         // Top/Bottom face fill as parallel lines with overlap
-        let is_bottom_layer = li == 0;
-        let is_top_layer = li + 1 == num_layers;
+        // is_bottom_layer / is_top_layer already computed above
         let mut spacing = o.face_fill_spacing.max(0.0);
         if spacing <= 1e-6 { spacing = 1e-3; }
         let mut overlap = o.face_overlap.max(0.0);
@@ -356,7 +361,8 @@ fn marching_squares_iso_contours(
         (x0 + t * (x1 - x0), y0 + t * (y1 - y0))
     }
 
-    let mut contours: Vec<Vec<(f32, f32)>> = Vec::new();
+    // Collect raw line segments for this slice
+    let mut raw_segments: Vec<((f32, f32), (f32, f32))> = Vec::new();
 
     for j in 0..ny {
         for i in 0..nx {
@@ -435,14 +441,146 @@ fn marching_squares_iso_contours(
                 _ => {}
             }
 
-            // Greedy connect segments into polylines per cell
-            for (a, b) in segs {
-                contours.push(vec![a, b]);
+            // Accumulate all cell segments; stitching happens globally after the grid scan
+            for (a, b) in segs { raw_segments.push((a, b)); }
+        }
+    }
+
+    // Global stitching: connect segments into ordered polylines (open or closed)
+    use std::collections::HashMap;
+
+    // Quantization tolerance for hashing vertices (protects against fp noise)
+    let eps = (dx.min(dy)).max(1e-6) * 0.25;
+    let inv = 1.0 / eps;
+    let key = |p: (f32, f32)| -> (i64, i64) {
+        (((p.0 * inv).round() as i64), ((p.1 * inv).round() as i64))
+    };
+
+    // Map unique quantized vertex to node index and store canonical coords
+    let mut node_index: HashMap<(i64, i64), usize> = HashMap::new();
+    let mut nodes: Vec<(f32, f32)> = Vec::new();
+    let mut segs_ix: Vec<(usize, usize)> = Vec::with_capacity(raw_segments.len());
+
+    for (a, b) in raw_segments.iter().copied() {
+        let ka = key(a);
+        let kb = key(b);
+        let ia = *node_index.entry(ka).or_insert_with(|| { let idx = nodes.len(); nodes.push(a); idx });
+        let ib = *node_index.entry(kb).or_insert_with(|| { let idx = nodes.len(); nodes.push(b); idx });
+        if ia != ib {
+            segs_ix.push((ia, ib));
+        }
+    }
+
+    // Build adjacency: for each node, list of incident segments with the other node
+    let mut adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); nodes.len()];
+    for (si, (a, b)) in segs_ix.iter().enumerate() {
+        adj[*a].push((si, *b));
+        adj[*b].push((si, *a));
+    }
+
+    let mut used = vec![false; segs_ix.len()];
+    let mut polylines: Vec<Vec<(f32, f32)>> = Vec::new();
+
+    // Helper fn: trace a chain starting from a node using an initial segment (optional)
+    fn trace_chain(
+        start_node: usize,
+        start_seg: Option<usize>,
+        adj: &Vec<Vec<(usize, usize)>>,
+        segs_ix: &Vec<(usize, usize)>,
+        used: &mut [bool],
+    ) -> Vec<usize> {
+        let mut chain: Vec<usize> = Vec::new(); // sequence of node indices
+        let mut curr = start_node;
+        let mut prev: Option<usize> = None;
+        if let Some(si) = start_seg {
+            used[si] = true;
+            let (a, b) = segs_ix[si];
+            let next = if a == curr { b } else { a };
+            chain.push(curr);
+            chain.push(next);
+            prev = Some(curr);
+            curr = next;
+        } else {
+            chain.push(curr);
+        }
+        loop {
+            // find an unused edge out of curr
+            let mut next_opt: Option<(usize, usize)> = None; // (seg_idx, next_node)
+            for (seg_idx, other) in &adj[curr] {
+                if used[*seg_idx] { continue; }
+                if let Some(pv) = prev { if *other == pv { continue; } }
+                next_opt = Some((*seg_idx, *other));
+                break;
+            }
+            if next_opt.is_none() {
+                // if nothing found, allow going back if an unused edge exists (dead-end case)
+                for (seg_idx, other) in &adj[curr] {
+                    if used[*seg_idx] { continue; }
+                    next_opt = Some((*seg_idx, *other));
+                    break;
+                }
+            }
+            if let Some((seg_idx, next_node)) = next_opt {
+                used[seg_idx] = true;
+                prev = Some(curr);
+                curr = next_node;
+                if curr == chain[0] {
+                    chain.push(curr);
+                    break;
+                }
+                chain.push(curr);
+            } else {
+                break;
+            }
+        }
+        chain
+    }
+
+    // First, trace all open chains (nodes with degree==1) for stability
+    for start in 0..nodes.len() {
+        if adj[start].len() == 1 {
+            // pick the single incident unused edge if any
+            let mut start_seg: Option<usize> = None;
+            for (si, _other) in &adj[start] { if !used[*si] { start_seg = Some(*si); break; } }
+            if start_seg.is_none() { continue; }
+            let chain_nodes = trace_chain(start, start_seg, &adj, &segs_ix, &mut used);
+            if chain_nodes.len() >= 2 {
+                let mut poly: Vec<(f32, f32)> = Vec::with_capacity(chain_nodes.len());
+                for ni in chain_nodes { poly.push(nodes[ni]); }
+                polylines.push(poly);
             }
         }
     }
 
-    // Merge tiny segments into longer polylines by simple stitching.
-    // This is a very light pass; robust joining is beyond current scope.
-    contours
+    // Then, trace remaining cycles
+    for (si, (a, _b)) in segs_ix.iter().enumerate() {
+        if used[si] { continue; }
+        let chain_nodes = trace_chain(*a, Some(si), &adj, &segs_ix, &mut used);
+        if chain_nodes.len() >= 2 {
+            let mut poly: Vec<(f32, f32)> = Vec::with_capacity(chain_nodes.len());
+            for ni in chain_nodes { poly.push(nodes[ni]); }
+            polylines.push(poly);
+        }
+    }
+
+    // Optional cleanup: drop very short polylines and dedup near-identical successive points
+    let mut cleaned: Vec<Vec<(f32, f32)>> = Vec::new();
+    let tol2 = (eps * eps) as f32;
+    for mut p in polylines {
+        if p.len() < 2 { continue; }
+        // remove successive duplicates
+        let mut q: Vec<(f32, f32)> = Vec::with_capacity(p.len());
+        let mut last: Option<(f32, f32)> = None;
+        for pt in p.into_iter() {
+            if let Some(lp) = last {
+                let dx = pt.0 - lp.0; let dy = pt.1 - lp.1;
+                if dx*dx + dy*dy <= tol2 { continue; }
+            }
+            last = Some(pt);
+            q.push(pt);
+        }
+        if q.len() >= 2 { cleaned.push(q); }
+    }
+
+    cleaned
 }
