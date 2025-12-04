@@ -54,6 +54,23 @@ struct CameraUniform {
     _pad0: f32,
 }
 
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+struct ShadingUniform {
+    light_dir: [f32; 3],
+    ambient: f32,
+    edge_boost: f32,
+    edge_power: f32,
+    orient_strength: f32,
+    aa_scale: f32,
+    // Halo controls
+    halo_scale: f32,
+    halo_opacity: f32,
+    // Align next vec4 to 16-byte boundary like WGSL std140
+    _pad_align0: [f32; 2],
+    halo_color: [f32; 4],
+}
+
 struct DepthTexture {
     view: wgpu::TextureView,
     format: wgpu::TextureFormat,
@@ -91,6 +108,11 @@ struct Renderer3D {
     camera_buffer: wgpu::Buffer,
     camera_bind_group: wgpu::BindGroup,
     pipeline: wgpu::RenderPipeline,
+    shading_buffer: wgpu::Buffer,
+    // Halo pass resources
+    camera_bind_group_halo: wgpu::BindGroup,
+    pipeline_halo: wgpu::RenderPipeline,
+    shading_buffer_halo: wgpu::Buffer,
 
     depth: DepthTexture,
 
@@ -127,23 +149,80 @@ impl Renderer3D {
             mapped_at_creation: false,
         });
 
+        // Shading uniform (lighting/edges/aa)
+        let shading_defaults = ShadingUniform {
+            light_dir: Vec3::new(0.4, 0.6, 1.0).normalize().to_array(),
+            ambient: 0.35,
+            edge_boost: 0.35,
+            edge_power: 2.0,
+            orient_strength: 0.0, // keep base color authoritative by default
+            aa_scale: 1.5,
+            halo_scale: 1.0,
+            halo_opacity: 0.0,
+            _pad_align0: [0.0, 0.0],
+            halo_color: [1.0, 1.0, 1.0, 1.0],
+        };
+        let shading_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("shading_buffer"),
+            contents: bytemuck::bytes_of(&shading_defaults),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
+        // Halo shading uniform (rendered in a separate pass)
+        let shading_halo = ShadingUniform {
+            halo_scale: 1.5,
+            halo_opacity: 0.5,
+            halo_color: [1.0, 1.0, 1.0, 1.0],
+            ..shading_defaults
+        };
+        let shading_buffer_halo = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("shading_buffer_halo"),
+            contents: bytemuck::bytes_of(&shading_halo),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
         let camera_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("camera_bgl"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        // CameraUniform: mat4x4 (64 bytes) + vec3 eye (12) + pad (4) = 80 bytes
+                        min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<CameraUniform>() as u64),
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        // Shading uniform expected by WGSL is 64 bytes
+                        min_binding_size: wgpu::BufferSize::new(64),
+                    },
+                    count: None,
+                },
+            ],
         });
         let camera_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("camera_bg"),
             layout: &camera_bgl,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: camera_buffer.as_entire_binding() }],
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: camera_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: shading_buffer.as_entire_binding() },
+            ],
+        });
+        let camera_bind_group_halo = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("camera_bg_halo"),
+            layout: &camera_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: camera_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: shading_buffer_halo.as_entire_binding() },
+            ],
         });
 
         // Shader
@@ -208,6 +287,39 @@ impl Renderer3D {
             cache: None,
         });
 
+        // Halo pipeline: depth-biased and rendered first, to sit behind the main lines
+        let pipeline_halo = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("spline_pipeline_halo"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                buffers: &vertex_buffers,
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: config.format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth.format,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::Less,
+                stencil: Default::default(),
+                bias: wgpu::DepthBiasState { constant: 1, slope_scale: 1.5, clamp: 0.0 },
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
         Self {
             quad_vb,
             quad_ib,
@@ -215,6 +327,11 @@ impl Renderer3D {
             camera_buffer,
             camera_bind_group,
             pipeline,
+            shading_buffer,
+            // Halo
+            shading_buffer_halo,
+            camera_bind_group_halo,
+            pipeline_halo,
             depth,
             splines: Vec::new(),
         }
@@ -254,7 +371,7 @@ impl Renderer3D {
         queue.write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&cam_u));
     }
 
-    fn render(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
+    fn render(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, halos_enabled: bool) {
         let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("3d_render_pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -271,10 +388,20 @@ impl Renderer3D {
             timestamp_writes: None,
             occlusion_query_set: None,
         });
-        rp.set_pipeline(&self.pipeline);
-        rp.set_bind_group(0, &self.camera_bind_group, &[]);
         rp.set_vertex_buffer(0, self.quad_vb.slice(..));
         rp.set_index_buffer(self.quad_ib.slice(..), wgpu::IndexFormat::Uint16);
+
+        if halos_enabled {
+            rp.set_pipeline(&self.pipeline_halo);
+            rp.set_bind_group(0, &self.camera_bind_group_halo, &[]);
+            for s in &self.splines {
+                rp.set_vertex_buffer(1, s.instance_buffer.slice(..));
+                rp.draw_indexed(0..self.quad_index_count, 0, 0..s.instance_count);
+            }
+        }
+
+        rp.set_pipeline(&self.pipeline);
+        rp.set_bind_group(0, &self.camera_bind_group, &[]);
         for s in &self.splines {
             rp.set_vertex_buffer(1, s.instance_buffer.slice(..));
             rp.draw_indexed(0..self.quad_index_count, 0, 0..s.instance_count);
@@ -295,6 +422,11 @@ struct App {
 
     renderer3d: Renderer3D,
     camera: Camera,
+    // UI toggles/params
+    halos_enabled: bool,
+    halo_scale: f32,
+    halo_opacity: f32,
+    halo_color: [f32; 3],
     last_cursor_pos: Option<Vec2>,
     mouse_down: bool,
 
@@ -465,6 +597,10 @@ impl App {
             egui_renderer,
             renderer3d,
             camera,
+            halos_enabled: true,
+            halo_scale: 1.5,
+            halo_opacity: 0.5,
+            halo_color: [1.0, 1.0, 1.0],
             last_cursor_pos: None,
             mouse_down: false,
             #[cfg(target_arch = "wasm32")]
@@ -550,6 +686,36 @@ impl App {
             ui.add(egui::Slider::new(&mut self.camera.distance, 0.5..=50.0).text("distance"));
             ui.add(egui::Slider::new(&mut self.camera.yaw, -std::f32::consts::PI..=std::f32::consts::PI).text("yaw"));
             ui.add(egui::Slider::new(&mut self.camera.pitch, -1.54..=1.54).text("pitch"));
+
+            ui.separator();
+            ui.label("Rendering");
+            let mut changed = false;
+            changed |= ui.checkbox(&mut self.halos_enabled, "Depth halos").changed();
+            ui.add(egui::Slider::new(&mut self.halo_scale, 1.0..=3.0).text("halo scale"));
+            ui.add(egui::Slider::new(&mut self.halo_opacity, 0.0..=1.0).text("halo opacity"));
+            ui.label("halo color (RGB)");
+            changed |= ui.add(egui::Slider::new(&mut self.halo_color[0], 0.0..=1.0).text("R")).changed();
+            changed |= ui.add(egui::Slider::new(&mut self.halo_color[1], 0.0..=1.0).text("G")).changed();
+            changed |= ui.add(egui::Slider::new(&mut self.halo_color[2], 0.0..=1.0).text("B")).changed();
+
+            // Push updated halo uniform to GPU if any parameter changed this frame
+            if changed {
+                let light_dir = Vec3::new(0.4, 0.6, 1.0).normalize().to_array();
+                let halo_col4 = [self.halo_color[0], self.halo_color[1], self.halo_color[2], 1.0];
+                let u = ShadingUniform {
+                    light_dir,
+                    ambient: 0.35,
+                    edge_boost: 0.35,
+                    edge_power: 2.0,
+                    orient_strength: 0.0,
+                    aa_scale: 1.5,
+                    halo_scale: self.halo_scale.max(1.0),
+                    halo_opacity: self.halo_opacity.clamp(0.0, 1.0),
+                    _pad_align0: [0.0, 0.0],
+                    halo_color: halo_col4,
+                };
+                self.queue.write_buffer(&self.renderer3d.shading_buffer_halo, 0, bytemuck::bytes_of(&u));
+            }
         });
 
         // Overlay: axis compass in the bottom-left corner
@@ -706,7 +872,7 @@ impl App {
         self.egui_renderer.update_buffers(&self.device, &self.queue, &mut encoder, &paint_jobs, &screen_desc);
 
         // 3D pass
-        self.renderer3d.render(&mut encoder, &view);
+        self.renderer3d.render(&mut encoder, &view, self.halos_enabled);
 
         // egui pass
         {

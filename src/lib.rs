@@ -10,6 +10,23 @@ struct Camera {
 
 @group(0) @binding(0) var<uniform> u_camera: Camera;
 
+// Shading controls (light, edges, AA, orientation tint, halo)
+struct Shading {
+    light_dir: vec3<f32>,
+    ambient: f32,
+    edge_boost: f32,
+    edge_power: f32,
+    orient_strength: f32,
+    aa_scale: f32,
+    // Halo controls. When halo_scale > 1.0 the pass is considered a halo pass
+    // and the shader renders with enlarged radius and halo color/opacity.
+    halo_scale: f32,
+    halo_opacity: f32,
+    _pad0: f32,
+    halo_color: vec4<f32>,
+};
+@group(0) @binding(1) var<uniform> u_shading: Shading;
+
 // Thick line segment impostor (capsule) rendered from a unit quad per instance.
 // Instance attributes describe a segment [p0,p1] in world space and a world-space radius.
 struct VsIn {
@@ -26,6 +43,9 @@ struct VsOut {
     @location(1) v_local: vec2<f32>,    // (t, s) = (perp, along) in world units
     @location(2) @interpolate(flat) half_len: f32,
     @location(3) @interpolate(flat) radius: f32,
+    @location(4) @interpolate(flat) axis: vec3<f32>,
+    @location(5) @interpolate(flat) right: vec3<f32>,
+    @location(6) world_pos: vec3<f32>,
 };
 
 @vertex
@@ -52,7 +72,9 @@ fn vs_main(in: VsIn) -> VsOut {
 
     let half_len = 0.5 * seg_len;
     // Local coordinates in segment frame
-    let t = in.corner.x * in.radius;     // perpendicular (thickness)
+    // For halo pass, enlarge radius by halo_scale; main pass sets halo_scale = 1.0
+    let r = in.radius * max(u_shading.halo_scale, 1.0);
+    let t = in.corner.x * r;              // perpendicular (thickness)
     let s = in.corner.y * half_len;      // along segment
 
     let world_pos = center + right * t + axis * s;
@@ -62,7 +84,10 @@ fn vs_main(in: VsIn) -> VsOut {
     out.color = in.color;
     out.v_local = vec2<f32>(t, s);
     out.half_len = half_len;
-    out.radius = in.radius;
+    out.radius = r;
+    out.axis = axis;
+    out.right = right;
+    out.world_pos = world_pos;
     return out;
 }
 
@@ -71,8 +96,41 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // Capsule SDF in the (t,s) 2D space where s is along the segment and t is perpendicular.
     let q = vec2<f32>(abs(in.v_local.y) - in.half_len, in.v_local.x);
     let outside = length(max(q, vec2<f32>(0.0, 0.0)));
-    if (outside > in.radius) { discard; }
-    return vec4<f32>(in.color, 1.0);
+    // Distance from edge (negative inside)
+    let dist = outside - in.radius;
+    // Analytical AA using screen-space derivatives
+    let fw = fwidth(dist) + 1e-6;
+    let coverage = clamp(0.5 - dist / (fw * max(u_shading.aa_scale, 1e-3)), 0.0, 1.0);
+    if (coverage <= 0.0) { discard; }
+
+    // Orientation tint (optional, blends with base color)
+    let dir = normalize(in.axis);
+    let triad = normalize(max(abs(dir), vec3<f32>(1e-3)));
+    let orient = triad / max(triad.x + triad.y + triad.z, 1e-3);
+    let base = mix(in.color, orient, clamp(u_shading.orient_strength, 0.0, 1.0));
+
+    // Fake cylinder normal for simple hemispheric lighting
+    let u = clamp(in.v_local.x / max(in.radius, 1e-6), -1.0, 1.0);
+    let binormal = normalize(cross(in.axis, in.right));
+    let n = normalize(in.right * u + binormal * sqrt(max(0.0, 1.0 - u*u)));
+    let l = normalize(u_shading.light_dir);
+    let lambert = max(dot(n, l), 0.0);
+    let shade = mix(u_shading.ambient, 1.0, lambert);
+    var rgb = base * shade;
+    var alpha = coverage;
+
+    // Silhouette/edge boost based on view alignment (main pass only)
+    let to_eye = normalize(u_camera.eye - in.world_pos);
+    let sil = pow(1.0 - abs(dot(dir, to_eye)), u_shading.edge_power);
+    rgb *= mix(1.0, 1.0 + u_shading.edge_boost, clamp(sil, 0.0, 1.0));
+
+    // Halo override: if halo_scale > 1 -> use halo color/opacity and skip boosts/lighting
+    if (u_shading.halo_scale > 1.01) {
+        rgb = u_shading.halo_color.xyz;
+        alpha = coverage * clamp(u_shading.halo_opacity, 0.0, 1.0);
+    }
+
+    return vec4<f32>(rgb, alpha);
 }
 "#;
 

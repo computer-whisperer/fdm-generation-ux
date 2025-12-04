@@ -36,19 +36,33 @@ fn shader_compiles_headless_and_pipeline_links() {
         source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(SHADER_WGSL)),
     });
 
-    // Bind group layout for Camera uniform
+    // Bind group layout for Camera + Shading uniforms
     let camera_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("camera_bgl"),
-        entries: &[wgpu::BindGroupLayoutEntry {
-            binding: 0,
-            visibility: wgpu::ShaderStages::VERTEX,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: false,
-                min_binding_size: None,
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    // Camera uniform is 80 bytes (mat4x4 + vec3 + padding)
+                    min_binding_size: wgpu::BufferSize::new(80),
+                },
+                count: None,
             },
-            count: None,
-        }],
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    // Shading uniform is 64 bytes per WGSL struct layout
+                    min_binding_size: wgpu::BufferSize::new(64),
+                },
+                count: None,
+            },
+        ],
     });
 
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -100,6 +114,30 @@ fn shader_compiles_headless_and_pipeline_links() {
         multisample: wgpu::MultisampleState::default(),
         multiview: None,
         cache: None,
+    });
+
+    // Create actual uniform buffers matching the declared minimum sizes and build a bind group.
+    // This will fail validation if sizes don't match the shader's expectation.
+    let camera_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("test_camera_buffer"),
+        size: 80,
+        usage: wgpu::BufferUsages::UNIFORM,
+        mapped_at_creation: false,
+    });
+    let shading_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("test_shading_buffer"),
+        size: 64,
+        usage: wgpu::BufferUsages::UNIFORM,
+        mapped_at_creation: false,
+    });
+
+    let _camera_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("test_camera_bg"),
+        layout: &camera_bgl,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: camera_buffer.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: shading_buffer.as_entire_binding() },
+        ],
     });
 }
 
