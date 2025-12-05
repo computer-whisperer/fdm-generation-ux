@@ -77,6 +77,32 @@ Backlog (lightweight, non‑binding)
 
 Agent Log (append new entries below this line, cull/summarize old entries when it gets lengthy)
 
+2025‑12‑05 10:20 local — Junie (gpt‑5‑2025‑08‑07)
+ - Goal: Move sequencing, retractions, and z‑hops into the WavyPoisson generator; drop NN reordering and post retraction pass for it. Emit per‑layer strokes in alternating up/down order.
+ - Changes:
+   - src/generators.rs:
+     - WavyPoissonOptions: added z‑hop controls `enable_zhop_in`, `zhop_in`, `enable_zhop_out`, `zhop_out` with defaults.
+     - `generate_wavy_poisson_cube_with`: replaced polylines_to_ops + NN/retract post passes with inline stroke emission:
+       - Alternates stroke directions (snake) per category; injects `Travel` to above‑start, optional `Unretract`, descent to layer Z, `ExtrudeLinear` segments, optional `Retract`, and optional lift to above‑end per stroke. Flow multipliers still applied per category.
+       - Removed `nearest_neighbor_order(true)` and `insert_simple_retractions(...)` for this generator.
+   - src/main.rs:
+     - WavyPoisson UI: renamed section to “Travel/Retraction & Z‑hop (generator‑level)”; added toggles/sliders for z‑hop in/out heights; hint that sequencing/retractions/z‑hops are inserted inline by the generator.
+ - Notes: `cargo test` passes. Default behavior unchanged when z‑hop disabled and retractions disabled. Export path for other generators unaffected.
+ - Next suggestions: Consider a per‑category start‑side toggle (start from near previous end) and optional bridge to avoid z‑hop when next stroke is adjacent; visualize z‑hop heights in preview.
+
+2025‑12‑05 08:59 local — Junie (gpt‑5‑2025‑08‑07)
+ - Goal: Add flow multipliers and wavy inner lines to WavyPoisson; align perimeter phases per layer.
+ - Changes:
+   - src/generators.rs:
+     - WavyPoissonOptions: added `perimeter_flow_mult`, `infill_flow_mult`, `top_bottom_flow_mult`, and `wavy_inner_lines` with defaults.
+     - Unified per-layer sine phase so all side perimeters align in each layer; kept same frequency/phase for top/bottom stripes.
+     - Infill: when `wavy_inner_lines` is true, generate sinusoidal inner lines using same frequency/phase and remove amplitude keepout; otherwise keep prior straight-line logic. 
+     - Applied separate flow multipliers by converting polyline categories independently with scaled line width.
+   - src/main.rs:
+     - UI for WavyPoisson: added checkbox “Wavy lines (inner)”; added “Flow multipliers” group with sliders for perimeter/infill/top-bottom (0.1–10×); updated help text about unified phase.
+ - Notes: `cargo test` passes. Existing sequencing, retractions, and ordering unchanged. 
+ - Next suggestions: Consider exposing a per-layer phase offset control; optionally preview flow multipliers in renderer by scaling preview radius; clamp multipliers >0 to avoid zero-volume paths.
+
 2025‑12‑05 01:02 local — Junie (gpt‑5‑2025‑08‑07)
  - Goal: Restore firmware retract option and make `to_gcode` honor it while keeping per‑generator retract decisions.
  - Changes:

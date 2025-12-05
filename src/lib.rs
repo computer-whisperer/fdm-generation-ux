@@ -191,7 +191,13 @@ pub enum FDMOperation {
     /// Non-extruding move to a 3D point (absolute coordinates).
     Travel { to: Point3 },
     /// Linear extrusion between two 3D points, with total deposited volume.
-    ExtrudeLinear { from: Point3, to: Point3, volume: Volume },
+    ///
+    /// Semantics:
+    /// - `from`/`to` are the deposition-space endpoints (centerline of the deposited bead).
+    /// - `nozzle_z_over_deposition` is an absolute clearance (in mm) added to the deposition Z
+    ///   to obtain the nozzle-space Z used for G-code emission for this segment.
+    ///   It is typically ~0.5 * layer_height and must be non-negative.
+    ExtrudeLinear { from: Point3, to: Point3, volume: Volume, nozzle_z_over_deposition: Length },
     /// Timed dwell.
     Dwell { duration: Time },
     /// Retract filament by a length along filament axis.
@@ -234,7 +240,7 @@ impl FDMPath {
             // Skip incompatible layers
             // We will take ownership of the operations to avoid borrow conflicts during grouping.
             let ops = std::mem::take(&mut layer.operations);
-            if ops.iter().any(|op| !matches!(op, FDMOperation::Travel {..} | FDMOperation::ExtrudeLinear {..})) {
+            if ops.iter().any(|op| !matches!(op, FDMOperation::Travel {..} | FDMOperation::ExtrudeLinear { .. })) {
                 layer.operations = ops; // put back unchanged
                 continue 'layer_loop;
             }
@@ -263,14 +269,14 @@ impl FDMPath {
                         cur_start = Some(to);
                         cur_end = None;
                     }
-                    FDMOperation::ExtrudeLinear { from, to, volume } => {
+                    FDMOperation::ExtrudeLinear { from, to, volume, nozzle_z_over_deposition } => {
                         if cur_ops.is_empty() {
                             // Inject a synthetic travel to the segment start
                             cur_ops.push(FDMOperation::Travel { to: from.clone() });
                             cur_start = Some(from.clone());
                         }
                         cur_end = Some(to.clone());
-                        cur_ops.push(FDMOperation::ExtrudeLinear { from, to, volume });
+                        cur_ops.push(FDMOperation::ExtrudeLinear { from, to, volume, nozzle_z_over_deposition });
                     }
                     _ => unreachable!(),
                 }
@@ -307,8 +313,8 @@ impl FDMPath {
                         let mut extrudes: Vec<FDMOperation> = g.ops.into_iter().skip(1).collect();
                         extrudes.reverse();
                         for op in &mut extrudes {
-                            if let FDMOperation::ExtrudeLinear { from, to, volume } = op.clone() {
-                                *op = FDMOperation::ExtrudeLinear { from: to, to: from, volume };
+                            if let FDMOperation::ExtrudeLinear { from, to, volume, nozzle_z_over_deposition } = op.clone() {
+                                *op = FDMOperation::ExtrudeLinear { from: to, to: from, volume, nozzle_z_over_deposition };
                             }
                         }
                         let mut new_ops = Vec::with_capacity(1 + extrudes.len());
@@ -330,6 +336,99 @@ impl FDMPath {
             layer.operations = new_ops;
         }
         any
+    }
+
+    /// Validate the path against basic DRC-style rules.
+    ///
+    /// Assumptions:
+    /// - Deposition-space Z uses a build plate at Z=0 (must not go below 0).
+    /// - `Travel` positions are in nozzle-space; `ExtrudeLinear` endpoints are deposition-space.
+    /// - Nozzle-space coordinates used for motion are obtained by adding XY directly from points,
+    ///   and Z as deposition Z + `nozzle_z_over_deposition` for extrusions; then global offsets
+    ///   (x/y/z) are applied to obtain machine coordinates for bound checks.
+    ///
+    /// Returns a list of human-readable messages (prefixed by "ERROR:" or "WARN:").
+    pub fn check(&self, settings: &GcodeSettings) -> Vec<String> {
+        let mut msgs = Vec::new();
+        let x_off = settings.x_offset.get::<millimeter>();
+        let y_off = settings.y_offset.get::<millimeter>();
+        let z_off = settings.z_offset.get::<millimeter>();
+        let min_x = settings.volume_min_x.get::<millimeter>();
+        let max_x = settings.volume_max_x.get::<millimeter>();
+        let min_y = settings.volume_min_y.get::<millimeter>();
+        let max_y = settings.volume_max_y.get::<millimeter>();
+        let min_z = settings.volume_min_z.get::<millimeter>();
+        let max_z = settings.volume_max_z.get::<millimeter>();
+
+        for (li, layer) in self.layers.iter().enumerate() {
+            for (oi, op) in layer.operations.iter().enumerate() {
+                match op {
+                    FDMOperation::Travel { to } => {
+                        let nx = to.x.get::<millimeter>() + x_off;
+                        let ny = to.y.get::<millimeter>() + y_off;
+                        let nz = to.z.get::<millimeter>() + z_off;
+                        if nx < min_x || nx > max_x || ny < min_y || ny > max_y || nz < min_z || nz > max_z {
+                            msgs.push(format!(
+                                "ERROR: Travel out of volume at layer {}, op {} -> X={:.3} Y={:.3} Z={:.3} (bounds X[{:.1},{:.1}] Y[{:.1},{:.1}] Z[{:.1},{:.1}])",
+                                li, oi, nx, ny, nz, min_x, max_x, min_y, max_y, min_z, max_z
+                            ));
+                        }
+                        if nz < 0.0 {
+                            msgs.push(format!(
+                                "ERROR: Travel below build plate (Z<0) at layer {}, op {} (Z={:.3})",
+                                li, oi, nz
+                            ));
+                        }
+                    }
+                    FDMOperation::ExtrudeLinear { from, to, volume, nozzle_z_over_deposition } => {
+                        let dep_from_z = from.z.get::<millimeter>();
+                        let dep_to_z = to.z.get::<millimeter>();
+                        let over = nozzle_z_over_deposition.get::<millimeter>();
+                        if over < 0.0 {
+                            msgs.push(format!(
+                                "ERROR: Negative nozzle_z_over_deposition ({:.3} mm) at layer {}, op {}",
+                                over, li, oi
+                            ));
+                        }
+                        if over == 0.0 {
+                            msgs.push(format!(
+                                "WARN: Zero nozzle_z_over_deposition at layer {}, op {}", li, oi
+                            ));
+                        }
+                        if dep_from_z - over < 0.0 || dep_to_z - over < 0.0 {
+                            msgs.push(format!(
+                                "ERROR: Deposition Z below build plate at layer {}, op {} (from_z={:.3}, to_z={:.3}, over:{:.3})",
+                                li, oi, dep_from_z, dep_to_z, over
+                            ));
+                        }
+                        // Nozzle-space endpoints for bounds
+                        let nx0 = from.x.get::<millimeter>() + x_off;
+                        let ny0 = from.y.get::<millimeter>() + y_off;
+                        let nz0 = dep_from_z + over + z_off;
+                        let nx1 = to.x.get::<millimeter>() + x_off;
+                        let ny1 = to.y.get::<millimeter>() + y_off;
+                        let nz1 = dep_to_z + over + z_off;
+                        for (ix, (nx, ny, nz)) in [(nx0, ny0, nz0), (nx1, ny1, nz1)].into_iter().enumerate() {
+                            if nx < min_x || nx > max_x || ny < min_y || ny > max_y || nz < min_z || nz > max_z {
+                                msgs.push(format!(
+                                    "ERROR: Extrusion endpoint {} out of volume at layer {}, op {} -> X={:.3} Y={:.3} Z={:.3}",
+                                    ix, li, oi, nx, ny, nz
+                                ));
+                            }
+                        }
+                        let v = volume.get::<cubic_millimeter>();
+                        if v <= 0.0 {
+                            msgs.push(format!(
+                                "WARN: Zero/negative volume segment at layer {}, op {} (V={:.6} mm^3)", li, oi, v
+                            ));
+                        }
+                    }
+                    FDMOperation::Dwell { .. } | FDMOperation::Retract { .. } | FDMOperation::Unretract { .. } => {}
+                }
+            }
+        }
+
+        msgs
     }
 
     /// Insert simple Retract/Unretract ops around Travel moves, reflecting prior implicit
@@ -395,10 +494,21 @@ impl FDMPath {
             settings.x_offset.get::<millimeter>(),
             settings.y_offset.get::<millimeter>()
         ));
+        out.push_str(&format!(
+            "; z_offset: Z={:.3} mm\n",
+            settings.z_offset.get::<millimeter>()
+        ));
+        out.push_str(&format!(
+            "; volume_bounds: X=[{:.1},{:.1}] Y=[{:.1},{:.1}] Z=[{:.1},{:.1}] mm\n",
+            settings.volume_min_x.get::<millimeter>(), settings.volume_max_x.get::<millimeter>(),
+            settings.volume_min_y.get::<millimeter>(), settings.volume_max_y.get::<millimeter>(),
+            settings.volume_min_z.get::<millimeter>(), settings.volume_max_z.get::<millimeter>(),
+        ));
 
         // Precompute offsets for header-time calculations
         let x_off = settings.x_offset.get::<millimeter>();
         let y_off = settings.y_offset.get::<millimeter>();
+        let z_off = settings.z_offset.get::<millimeter>();
 
         // Emit EXCLUDE_OBJECT_DEFINE with a padded bounding box if geometry exists (Klipper only)
         let mut min_x = f32::INFINITY;
@@ -546,14 +656,16 @@ impl FDMPath {
                     FDMOperation::Travel { to } => {
                         let x = to.x.get::<millimeter>() + x_off;
                         let y = to.y.get::<millimeter>() + y_off;
-                        let z = to.z.get::<millimeter>();
+                        // Travel is in nozzle-space; apply global Z offset only.
+                        let z = to.z.get::<millimeter>() + z_off;
                         out.push_str(&format!("G0 F{:.0} X{:.3} Y{:.3} Z{:.3}\n", travel_f, x, y, z));
                         last_xyz_mm = Some((x, y, z));
                     }
-                    FDMOperation::ExtrudeLinear { from, to, volume } => {
+                    FDMOperation::ExtrudeLinear { from, to, volume, nozzle_z_over_deposition } => {
                         let tx = to.x.get::<millimeter>() + x_off;
                         let ty = to.y.get::<millimeter>() + y_off;
-                        let tz = to.z.get::<millimeter>();
+                        // Extrusion Z is computed from deposition Z plus the per-extrusion nozzle-over-deposition, then global Z offset
+                        let tz = to.z.get::<millimeter>() + nozzle_z_over_deposition.get::<millimeter>() + z_off;
                         // Convert deposited volume to filament length (absolute E)
                         let v = volume.get::<cubic_millimeter>(); // mm^3
                         let e_inc = if a_fil > 0.0 { v / a_fil } else { 0.0 };
@@ -621,7 +733,7 @@ impl FDMPath {
         let mut out = Vec::new();
         for (li, layer) in self.layers.iter().enumerate() {
             for op in &layer.operations {
-                if let FDMOperation::ExtrudeLinear { from, to, volume } = op {
+                if let FDMOperation::ExtrudeLinear { from, to, volume, .. } = op {
                     let a = from.to_vec3_mm();
                     let b = to.to_vec3_mm();
                     let l = (b - a).length().max(1e-6);
@@ -720,6 +832,15 @@ pub struct GcodeSettings {
     // XY offset applied to all emitted coordinates (in mm)
     pub x_offset: Length,
     pub y_offset: Length,
+    /// Z offset applied to all emitted nozzle-space Z coordinates (in mm)
+    pub z_offset: Length,
+    /// Printer volume bounds for DRC checks (machine coordinates, mm)
+    pub volume_min_x: Length,
+    pub volume_max_x: Length,
+    pub volume_min_y: Length,
+    pub volume_max_y: Length,
+    pub volume_min_z: Length,
+    pub volume_max_z: Length,
     pub nozzle_temp_c: f32,        // nozzle temperature in Celsius (0 to skip)
     pub bed_temp_c: f32,           // bed temperature in Celsius (0 to skip)
     pub wait_for_temp: bool,       // use M109/M190 to wait for temps
@@ -743,6 +864,13 @@ impl Default for GcodeSettings {
             print_speed: Velocity::new::<meter_per_second>(0.060),  // 60 mm/s
             x_offset: Length::new::<millimeter>(110.0),
             y_offset: Length::new::<millimeter>(110.0),
+            z_offset: Length::new::<millimeter>(0.0),
+            volume_min_x: Length::new::<millimeter>(0.0),
+            volume_max_x: Length::new::<millimeter>(300.0),
+            volume_min_y: Length::new::<millimeter>(0.0),
+            volume_max_y: Length::new::<millimeter>(300.0),
+            volume_min_z: Length::new::<millimeter>(0.0),
+            volume_max_z: Length::new::<millimeter>(300.0),
             nozzle_temp_c: 200.0,
             bed_temp_c: 60.0,
             wait_for_temp: true,

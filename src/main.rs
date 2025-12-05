@@ -505,6 +505,8 @@ struct App {
     export_gcode_open: bool,
     #[cfg(target_arch = "wasm32")]
     last_gcode_text: String,
+    // Confirmation modal before exporting when DRC has issues
+    confirm_export_open: bool,
     // WASM path import/export modals
     #[cfg(target_arch = "wasm32")]
     export_path_open: bool,
@@ -537,9 +539,31 @@ struct App {
 
     // Cached FDM path (drives both preview and export)
     current_path: Option<FDMPath>,
+    // DRC / path checks
+    drc_messages: Vec<String>,
+    drc_error_count: usize,
+    drc_warn_count: usize,
 }
 
 impl App {
+    fn recompute_drc(&mut self) {
+        if let Some(ref path) = self.current_path {
+            let msgs = path.check(&self.gcode_settings);
+            let mut e = 0usize;
+            let mut w = 0usize;
+            for m in &msgs {
+                if m.starts_with("ERROR:") { e += 1; }
+                else if m.starts_with("WARN:") { w += 1; }
+            }
+            self.drc_messages = msgs;
+            self.drc_error_count = e;
+            self.drc_warn_count = w;
+        } else {
+            self.drc_messages.clear();
+            self.drc_error_count = 0;
+            self.drc_warn_count = 0;
+        }
+    }
     async fn new(event_loop: &EventLoop<()>) -> Result<Self> {
         #[cfg(target_arch = "wasm32")]
         let window: Arc<Window> = {
@@ -672,12 +696,6 @@ impl App {
         // Default to Gyroid generator with previous constants
         let generator = GeneratorKind::Gyroid;
         let mut gyroid_opts = GyroidOptions::default();
-        // Match previous constants (mm)
-        gyroid_opts.side = Length::new::<millimeter>(1.0);
-        gyroid_opts.layer_height = Length::new::<millimeter>(0.05);
-        gyroid_opts.line_width = Length::new::<millimeter>(0.012);
-        gyroid_opts.density = 2.0;
-        gyroid_opts.iso_level = 0.0;
         let hollow_opts = HollowCubeOptions::default();
         let random_opts = RandomLinesOptions::default();
         let mut wavy_opts = WavyPoissonOptions::default();
@@ -733,6 +751,7 @@ impl App {
             export_gcode_open: false,
             #[cfg(target_arch = "wasm32")]
             last_gcode_text: String::new(),
+            confirm_export_open: false,
             #[cfg(target_arch = "wasm32")]
             export_path_open: false,
             #[cfg(target_arch = "wasm32")]
@@ -760,6 +779,9 @@ impl App {
             #[cfg(target_arch = "wasm32")]
             dbg_input: 0,
             current_path: None,
+            drc_messages: Vec::new(),
+            drc_error_count: 0,
+            drc_warn_count: 0,
         };
 
         // Try to auto-load saved G-code settings
@@ -771,6 +793,38 @@ impl App {
         }
 
         Ok(app)
+    }
+
+    fn export_gcode_now(&mut self) {
+        // Export from cached path
+        if let Some(ref path) = self.current_path {
+            let g = path.to_gcode(&self.gcode_settings);
+
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                use std::fs;
+                use std::path::PathBuf;
+                let mut p = PathBuf::from("dist");
+                let _ = fs::create_dir_all(&p);
+                p.push("preview.gcode");
+                match fs::write(&p, g.as_bytes()) {
+                    Ok(_) => {
+                        self.last_export_info = Some(format!("Saved: {}", p.display()));
+                    }
+                    Err(e) => {
+                        self.last_export_info = Some(format!("Failed to save: {}", e));
+                    }
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                self.last_gcode_text = g;
+                self.export_gcode_open = true;
+                self.last_export_info = Some("Generated (copy from modal)".to_string());
+            }
+        } else {
+            self.last_export_info = Some("No generated path. Click Generate first.".to_string());
+        }
     }
 
     // ---------- Settings persistence ----------
@@ -1238,6 +1292,16 @@ impl App {
                     if ui.add(egui::Slider::new(&mut spp, 8.0..=128.0).text("samples per cycle")).changed() { self.wavy_opts.samples_per_cycle = spp; regen_needed = true; }
 
                     ui.separator();
+                    let mut any_wave = false;
+                    any_wave |= ui.checkbox(&mut self.wavy_opts.wavy_inner_lines, "Wavy lines (inner)").changed();
+                    if self.wavy_opts.wavy_inner_lines {
+                        ui.small("Inner Poisson lines become sinusoidal with the same frequency and per-layer phase as the perimeters. Keepout is disabled.");
+                    } else {
+                        ui.small("Straight inner lines keep a keepout margin equal to amplitude to avoid intersecting wavy borders.");
+                    }
+                    if any_wave { regen_needed = true; }
+
+                    ui.separator();
                     ui.collapsing("Top/Bottom face fill", |ui| {
                         let mut any_changed = false;
                         ui.horizontal(|ui| {
@@ -1257,10 +1321,19 @@ impl App {
                     });
 
                     ui.separator();
-                    ui.small("Side faces alternate automatically (±X omitted on X-line layers, ±Y omitted on Y-line layers). Infill lines clip to previous layer's edges ±overlap. Straight infill uses a keepout margin equal to the amplitude to avoid intersecting the wavy border. On solid bottom/top layers, orthogonal borders are omitted; those layers consist only of sinusoidal stripes.");
+                    ui.small("Perimeter waves share a unified phase per layer so crests align around the object. Side faces alternate automatically. Straight inner infill clips to previous layer edges ±overlap and uses a keepout = amplitude unless ‘Wavy lines (inner)’ is enabled.");
 
                     ui.separator();
-                    ui.collapsing("Travel/Retraction", |ui| {
+                    ui.collapsing("Flow multipliers", |ui| {
+                        let mut any_flow = false;
+                        any_flow |= ui.add(egui::Slider::new(&mut self.wavy_opts.perimeter_flow_mult, 0.1..=10.0).logarithmic(true).text("perimeter flow ×")).changed();
+                        any_flow |= ui.add(egui::Slider::new(&mut self.wavy_opts.infill_flow_mult, 0.1..=10.0).logarithmic(true).text("infill flow ×")).changed();
+                        any_flow |= ui.add(egui::Slider::new(&mut self.wavy_opts.top_bottom_flow_mult, 0.1..=10.0).logarithmic(true).text("top/bottom flow ×")).changed();
+                        if any_flow { regen_needed = true; }
+                    });
+
+                    ui.separator();
+                    ui.collapsing("Travel/Retraction & Z-hop (generator-level)", |ui| {
                         let mut any = false;
                         any |= ui.checkbox(&mut self.wavy_opts.enable_retractions, "Enable retractions on travels").changed();
                         let mut r_mm = self.wavy_opts.retract_length.get::<millimeter>();
@@ -1269,6 +1342,16 @@ impl App {
                         let mut ue_mm = self.wavy_opts.unretract_extra.get::<millimeter>();
                         any |= ui.add(egui::Slider::new(&mut ue_mm, 0.0..=1.0).text("unretract extra (mm)")).changed();
                         if any { self.wavy_opts.unretract_extra = Length::new::<millimeter>(ue_mm); }
+                        ui.separator();
+                        ui.small("For this generator, sequencing, retractions, and z-hops are inserted inline per stroke; no post-processing reordering is used.");
+                        any |= ui.checkbox(&mut self.wavy_opts.enable_zhop_in, "Enable z-hop into stroke").changed();
+                        let mut zh_in = self.wavy_opts.zhop_in.get::<millimeter>();
+                        any |= ui.add(egui::Slider::new(&mut zh_in, 0.0..=2.0).text("z-hop in height (mm)")).changed();
+                        if any { self.wavy_opts.zhop_in = Length::new::<millimeter>(zh_in); }
+                        any |= ui.checkbox(&mut self.wavy_opts.enable_zhop_out, "Enable z-hop out of stroke").changed();
+                        let mut zh_out = self.wavy_opts.zhop_out.get::<millimeter>();
+                        any |= ui.add(egui::Slider::new(&mut zh_out, 0.0..=2.0).text("z-hop out height (mm)")).changed();
+                        if any { self.wavy_opts.zhop_out = Length::new::<millimeter>(zh_out); }
                         if any { regen_needed = true; }
                     });
                 }
@@ -1314,13 +1397,14 @@ impl App {
             ui.separator();
             ui.collapsing("G-code Settings", |ui| {
                 let s = &mut self.gcode_settings;
+                let mut settings_changed = false;
                 ui.horizontal(|ui| {
                     ui.label("G-code flavor");
                     egui::ComboBox::from_id_source("gcode_flavor_combo")
                         .selected_text(match s.flavor { GcodeFlavor::Klipper => "Klipper", GcodeFlavor::Marlin => "Marlin" })
                         .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut s.flavor, GcodeFlavor::Klipper, "Klipper");
-                            ui.selectable_value(&mut s.flavor, GcodeFlavor::Marlin, "Marlin");
+                            settings_changed |= ui.selectable_value(&mut s.flavor, GcodeFlavor::Klipper, "Klipper").clicked();
+                            settings_changed |= ui.selectable_value(&mut s.flavor, GcodeFlavor::Marlin, "Marlin").clicked();
                         });
                 });
                 // Units are now explicit (mm) via uom in the generation path; scene scaling removed.
@@ -1329,73 +1413,86 @@ impl App {
                     let mut x_mm = s.x_offset.get::<millimeter>();
                     let changed = ui.add(egui::DragValue::new(&mut x_mm).speed(1.0).clamp_range(-1000.0..=1000.0)).changed();
                     if changed { s.x_offset = Length::new::<millimeter>(x_mm); }
+                    settings_changed |= changed;
                 });
                 ui.horizontal(|ui| {
                     ui.label("Y offset (mm)");
                     let mut y_mm = s.y_offset.get::<millimeter>();
                     let changed = ui.add(egui::DragValue::new(&mut y_mm).speed(1.0).clamp_range(-1000.0..=1000.0)).changed();
                     if changed { s.y_offset = Length::new::<millimeter>(y_mm); }
+                    settings_changed |= changed;
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Z offset (mm)");
+                    let mut z_mm = s.z_offset.get::<millimeter>();
+                    let changed = ui.add(egui::DragValue::new(&mut z_mm).speed(0.1).clamp_range(-100.0..=100.0)).changed();
+                    if changed { s.z_offset = Length::new::<millimeter>(z_mm); }
+                    settings_changed |= changed;
                 });
                 // Volumetric extrusion is determined in FDMPath operations; legacy line width/height removed.
                 ui.horizontal(|ui| {
                     ui.label("Filament diameter (mm)");
-                    ui.add(egui::DragValue::new(&mut s.filament_diameter_mm).speed(0.01).clamp_range(0.5..=3.0));
+                    settings_changed |= ui.add(egui::DragValue::new(&mut s.filament_diameter_mm).speed(0.01).clamp_range(0.5..=3.0)).changed();
                 });
                 // Flow multiplier removed in favor of explicit volumes per operation.
                 ui.horizontal(|ui| {
                     ui.label("Travel speed (mm/s)");
                     let mut v_mm_s = s.travel_speed.get::<meter_per_second>() * 1000.0;
-                    if ui.add(egui::DragValue::new(&mut v_mm_s).speed(1.0).clamp_range(1.0..=500.0)).changed() {
+                    let changed = ui.add(egui::DragValue::new(&mut v_mm_s).speed(1.0).clamp_range(1.0..=500.0)).changed();
+                    if changed {
                         s.travel_speed = Velocity::new::<meter_per_second>(v_mm_s / 1000.0);
                     }
+                    settings_changed |= changed;
                 });
                 ui.horizontal(|ui| {
                     ui.label("Print speed (mm/s)");
                     let mut v_mm_s = s.print_speed.get::<meter_per_second>() * 1000.0;
-                    if ui.add(egui::DragValue::new(&mut v_mm_s).speed(1.0).clamp_range(1.0..=300.0)).changed() {
+                    let changed = ui.add(egui::DragValue::new(&mut v_mm_s).speed(1.0).clamp_range(1.0..=300.0)).changed();
+                    if changed {
                         s.print_speed = Velocity::new::<meter_per_second>(v_mm_s / 1000.0);
                     }
+                    settings_changed |= changed;
                 });
 
                 ui.separator();
                 ui.horizontal(|ui| {
                     ui.label("Nozzle temp (°C)");
-                    ui.add(egui::DragValue::new(&mut s.nozzle_temp_c).speed(1.0).clamp_range(0.0..=320.0));
+                    settings_changed |= ui.add(egui::DragValue::new(&mut s.nozzle_temp_c).speed(1.0).clamp_range(0.0..=320.0)).changed();
                 });
                 ui.horizontal(|ui| {
                     ui.label("Bed temp (°C)");
-                    ui.add(egui::DragValue::new(&mut s.bed_temp_c).speed(1.0).clamp_range(0.0..=130.0));
+                    settings_changed |= ui.add(egui::DragValue::new(&mut s.bed_temp_c).speed(1.0).clamp_range(0.0..=130.0)).changed();
                 });
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut s.wait_for_temp, "Wait for temps (M190/M109)");
+                    settings_changed |= ui.checkbox(&mut s.wait_for_temp, "Wait for temps (M190/M109)").changed();
                 });
                 ui.horizontal(|ui| {
                     ui.label("Fan after first layer (%)");
-                    ui.add(egui::Slider::new(&mut s.fan_percent, 0.0..=100.0));
+                    settings_changed |= ui.add(egui::Slider::new(&mut s.fan_percent, 0.0..=100.0)).changed();
                 });
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut s.reset_e_each_layer, "Reset E at each layer (G92)");
+                    settings_changed |= ui.checkbox(&mut s.reset_e_each_layer, "Reset E at each layer (G92)").changed();
                 });
 
                 ui.separator();
                 if s.flavor == GcodeFlavor::Klipper {
-                    ui.checkbox(&mut s.klipper_use_macros, "Use Klipper macros (start/end)");
+                    settings_changed |= ui.checkbox(&mut s.klipper_use_macros, "Use Klipper macros (start/end)").changed();
                     if s.klipper_use_macros {
                         ui.horizontal(|ui| {
                             ui.label("Start macro");
-                            ui.add(egui::TextEdit::singleline(&mut s.klipper_start_macro).desired_width(140.0));
+                            settings_changed |= ui.add(egui::TextEdit::singleline(&mut s.klipper_start_macro).desired_width(140.0)).changed();
                         });
                         ui.horizontal(|ui| {
                             ui.label("End macro");
-                            ui.add(egui::TextEdit::singleline(&mut s.klipper_end_macro).desired_width(140.0));
+                            settings_changed |= ui.add(egui::TextEdit::singleline(&mut s.klipper_end_macro).desired_width(140.0)).changed();
                         });
                         ui.horizontal(|ui| {
                             ui.label("Bed param key");
-                            ui.add(egui::TextEdit::singleline(&mut s.klipper_bed_param).desired_width(120.0));
+                            settings_changed |= ui.add(egui::TextEdit::singleline(&mut s.klipper_bed_param).desired_width(120.0)).changed();
                         });
                         ui.horizontal(|ui| {
                             ui.label("Hotend param key");
-                            ui.add(egui::TextEdit::singleline(&mut s.klipper_hotend_param).desired_width(120.0));
+                            settings_changed |= ui.add(egui::TextEdit::singleline(&mut s.klipper_hotend_param).desired_width(120.0)).changed();
                         });
                         ui.small("Example: PRINT_START BED=85 HOTEND0=250 — make sure names match your macros.");
                     }
@@ -1403,11 +1500,14 @@ impl App {
                     ui.small("Marlin: start/end are emitted inline (no firmware macros).");
                 }
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut s.use_firmware_retract, "Use firmware retract (G10/G11)");
+                    settings_changed |= ui.checkbox(&mut s.use_firmware_retract, "Use firmware retract (G10/G11)").changed();
                 });
                 if s.use_firmware_retract && s.flavor == GcodeFlavor::Marlin {
                     ui.small("Requires Marlin FWRETRACT to be enabled; otherwise disable and use E-based retract.");
                 }
+
+                // If any G-code setting changed this frame, recompute DRC
+                if settings_changed { self.recompute_drc(); }
 
 
                 ui.separator();
@@ -1423,7 +1523,7 @@ impl App {
                     }
                     if ui.button("Load settings").clicked() {
                         match self.load_gcode_settings() {
-                            Ok(()) => { self.last_settings_info = Some("Settings loaded".to_string()); self.pending_change = true; }
+                            Ok(()) => { self.last_settings_info = Some("Settings loaded".to_string()); self.pending_change = true; self.recompute_drc(); }
                             Err(e) => { self.last_settings_info = Some(format!("Load failed: {}", e)); }
                         }
                     }
@@ -1431,40 +1531,18 @@ impl App {
                         self.gcode_settings = GcodeSettings::default();
                         self.last_settings_info = Some("Settings reset to defaults".to_string());
                         self.pending_change = true;
+                        self.recompute_drc();
                     }
                 });
                 if let Some(msg) = &self.last_settings_info { ui.small(msg); }
 
                 ui.separator();
                 if ui.button("Export G-code").clicked() {
-                    // Export from cached path
-                    if let Some(ref path) = self.current_path {
-                        let g = path.to_gcode(&self.gcode_settings);
-
-                        #[cfg(not(target_arch = "wasm32"))]
-                        {
-                            use std::fs;
-                            use std::path::PathBuf;
-                            let mut p = PathBuf::from("dist");
-                            let _ = fs::create_dir_all(&p);
-                            p.push("preview.gcode");
-                            match fs::write(&p, g.as_bytes()) {
-                                Ok(_) => {
-                                    self.last_export_info = Some(format!("Saved: {}", p.display()));
-                                }
-                                Err(e) => {
-                                    self.last_export_info = Some(format!("Failed to save: {}", e));
-                                }
-                            }
-                        }
-                        #[cfg(target_arch = "wasm32")]
-                        {
-                            self.last_gcode_text = g;
-                            self.export_gcode_open = true;
-                            self.last_export_info = Some("Generated (copy from modal)".to_string());
-                        }
+                    if self.drc_error_count > 0 || self.drc_warn_count > 0 {
+                        // Ask for confirmation when DRC has issues
+                        self.confirm_export_open = true;
                     } else {
-                        self.last_export_info = Some("No generated path. Click Generate first.".to_string());
+                        self.export_gcode_now();
                     }
                 }
                 if let Some(info) = &self.last_export_info {
@@ -1510,6 +1588,7 @@ impl App {
                                     Ok(path) => {
                                         let splines = path.generate_splines();
                                         self.current_path = Some(path);
+                                        self.recompute_drc();
                                         self.apply_splines(splines);
                                         self.last_path_info = Some(format!("Loaded path: {}", p.display()));
                                     }
@@ -1527,11 +1606,89 @@ impl App {
                 });
                 if let Some(info) = &self.last_path_info { ui.label(info); }
             }); // end G-code Settings collapsing
+
+            ui.separator();
+            ui.collapsing("Path Check (DRC)", |ui| {
+                let summary = format!("Errors: {}  Warnings: {}", self.drc_error_count, self.drc_warn_count);
+                ui.label(summary);
+                egui::ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
+                    if self.current_path.is_none() {
+                        ui.small("No geometry.");
+                    } else if self.drc_messages.is_empty() {
+                        ui.small("No issues found.");
+                    } else {
+                        for m in &self.drc_messages {
+                            if m.starts_with("ERROR:") {
+                                ui.colored_label(egui::Color32::from_rgb(220, 64, 64), m);
+                            } else if m.starts_with("WARN:") {
+                                ui.colored_label(egui::Color32::from_rgb(220, 180, 64), m);
+                            } else {
+                                ui.label(m);
+                            }
+                        }
+                    }
+                });
+            });
             }); // end ScrollArea
         }); // end SidePanel
 
         // Overlay: axis compass in the bottom-left corner
         self.draw_axis_compass();
+
+        // Confirmation modal (all targets): warn about DRC issues before exporting
+        if self.confirm_export_open {
+            let mut open = self.confirm_export_open;
+            let err_cnt = self.drc_error_count;
+            let warn_cnt = self.drc_warn_count;
+            let has_geom = self.current_path.is_some();
+            let msgs = self.drc_messages.clone();
+            let mut proceed_anyway = false;
+            let mut cancel_clicked = false;
+            egui::Window::new("DRC issues detected")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(true)
+                .default_size(egui::vec2(520.0, 340.0))
+                .show(&self.egui_ctx, |ui| {
+                    ui.label(format!(
+                        "There are {} error(s) and {} warning(s) in the Path Check (DRC).",
+                        err_cnt, warn_cnt
+                    ));
+                    ui.label("Exporting G-code with these issues may result in unusable or unsafe toolpaths.");
+                    ui.separator();
+                    egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                        if !has_geom {
+                            ui.small("No geometry.");
+                        } else if msgs.is_empty() {
+                            ui.small("No issues found.");
+                        } else {
+                            for m in &msgs {
+                                if m.starts_with("ERROR:") {
+                                    ui.colored_label(egui::Color32::from_rgb(220, 64, 64), m);
+                                } else if m.starts_with("WARN:") {
+                                    ui.colored_label(egui::Color32::from_rgb(220, 180, 64), m);
+                                } else {
+                                    ui.label(m);
+                                }
+                            }
+                        }
+                    });
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Proceed anyway").clicked() { proceed_anyway = true; }
+                        if ui.button("Cancel").clicked() { cancel_clicked = true; }
+                    });
+                });
+            // Apply actions after the UI borrow ends
+            if proceed_anyway {
+                self.export_gcode_now();
+                self.confirm_export_open = false;
+            } else if cancel_clicked {
+                self.confirm_export_open = false;
+            } else {
+                self.confirm_export_open = open;
+            }
+        }
 
         // Web-only: modal with generated G-code for copy/save
         #[cfg(target_arch = "wasm32")]
@@ -1603,6 +1760,7 @@ impl App {
                             Ok(path) => {
                                 let splines = path.generate_splines();
                                 self.current_path = Some(path);
+                                self.recompute_drc();
                                 self.apply_splines(splines);
                                 self.last_path_info = Some("Path loaded".to_string());
                                 self.import_path_open = false;
@@ -1750,6 +1908,7 @@ impl App {
         };
         let splines = path.generate_splines();
         self.current_path = Some(path);
+        self.recompute_drc();
         self.apply_splines(splines);
     }
 
@@ -1855,12 +2014,14 @@ impl App {
                     {
                         let path = msg.path;
                         self.current_path = Some(path);
+                        self.recompute_drc();
                         self.apply_gpu_splines(msg.gpu_splines, msg.layer_max_available);
                     }
                     #[cfg(target_arch = "wasm32")]
                     {
                         let path = msg.path;
                         self.current_path = Some(path);
+                        self.recompute_drc();
                         self.apply_splines(msg.splines);
                     }
                     self.active_job_id = None;
