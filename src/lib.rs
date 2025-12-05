@@ -1,5 +1,11 @@
 use glam::{Mat4, Vec3};
 use std::f32::consts::PI;
+// Units of measure (SI, f32 backend)
+use uom::si::f32::{Length, Time, Volume, Velocity};
+use uom::si::length::millimeter;
+use uom::si::time::{millisecond, second};
+use uom::si::volume::cubic_millimeter;
+use uom::si::velocity::meter_per_second;
 
 // Expose generator system to downstream (binary) crate
 pub mod generators;
@@ -163,18 +169,41 @@ impl Spline {
     }
 }
 
-// ----- FDM-style layered path data -----
+// ----- FDM-style layered path data (UOM-based) -----
 
-#[derive(Clone, Debug)]
-pub struct Polyline {
-    pub points: Vec<Vec3>,
-    pub radius: f32,
+/// 3D point with unit-typed coordinates.
+#[derive(Clone, Copy, Debug)]
+pub struct Point3 {
+    pub x: Length,
+    pub y: Length,
+    pub z: Length,
+}
+
+impl Point3 {
+    pub fn new_mm(x: f32, y: f32, z: f32) -> Self {
+        Self { x: Length::new::<millimeter>(x), y: Length::new::<millimeter>(y), z: Length::new::<millimeter>(z) }
+    }
+    pub fn to_vec3_mm(&self) -> Vec3 { Vec3::new(self.x.get::<millimeter>(), self.y.get::<millimeter>(), self.z.get::<millimeter>()) }
 }
 
 #[derive(Clone, Debug)]
+pub enum FDMOperation {
+    /// Non-extruding move to a 3D point (absolute coordinates).
+    Travel { to: Point3 },
+    /// Linear extrusion between two 3D points, with total deposited volume.
+    ExtrudeLinear { from: Point3, to: Point3, volume: Volume },
+    /// Timed dwell.
+    Dwell { duration: Time },
+    /// Retract filament by a length along filament axis.
+    Retract { length: Length },
+    /// Unretract (prime) filament by a length along filament axis.
+    Unretract { length: Length },
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct FDMLayer {
-    pub z: f32,
-    pub polylines: Vec<Polyline>,
+    /// Sequence of printing operations assigned to this layer index.
+    pub operations: Vec<FDMOperation>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -190,10 +219,9 @@ impl FDMPath {
     /// - Units in millimeters (G21).
     /// - Basic temperature control (bed/nozzle) with optional waiting;
     ///   fan off at start and optional fan on after first layer.
-    /// - Simple per-polyline travel to start, then linear extrusion along segments.
-    /// - Z is taken directly from each FDMLayer; XY are scaled by `settings.mm_per_unit`.
-    /// - Extrusion is computed volumetrically from segment length, `line_width_mm`,
-    ///   and `layer_height_mm`, converted to filament length using `filament_diameter_mm`.
+    /// - Emits absolute coordinates (G90) and absolute extrusion (M82).
+    /// - Consumes FDMOperations directly; ExtrudeLinear provides total deposited Volume,
+    ///   which is converted to filament length using `filament_diameter_mm` at G-code time.
     pub fn to_gcode(&self, settings: &GcodeSettings) -> String {
         let mut out = String::new();
 
@@ -201,16 +229,18 @@ impl FDMPath {
         out.push_str("; gcode-mesh preview G-code\n");
         out.push_str("; Units: mm, Abs pos (G90), Abs extrude (M82)\n");
         out.push_str(&format!(
-            "; mm_per_unit: {:.6}, line_width: {:.3} mm, layer_height: {:.3} mm, filament_diam: {:.2} mm, flow: {:.3}\n",
-            settings.mm_per_unit, settings.line_width_mm, settings.layer_height_mm, settings.filament_diameter_mm, settings.flow
+            "; filament_diam: {:.2} mm\n",
+            settings.filament_diameter_mm
         ));
-        out.push_str(&format!("; first_layer_height: {:.3} mm\n", settings.first_layer_height_mm));
-        out.push_str(&format!("; xy_offset: X={:.3} mm, Y={:.3} mm\n", settings.x_offset_mm, settings.y_offset_mm));
+        out.push_str(&format!(
+            "; xy_offset: X={:.3} mm, Y={:.3} mm\n",
+            settings.x_offset.get::<millimeter>(),
+            settings.y_offset.get::<millimeter>()
+        ));
 
         // Precompute offsets for header-time calculations
-        let scale = settings.mm_per_unit;
-        let x_off = settings.x_offset_mm;
-        let y_off = settings.y_offset_mm;
+        let x_off = settings.x_offset.get::<millimeter>();
+        let y_off = settings.y_offset.get::<millimeter>();
 
         // Emit EXCLUDE_OBJECT_DEFINE with a padded bounding box if geometry exists (Klipper only)
         let mut min_x = f32::INFINITY;
@@ -218,20 +248,33 @@ impl FDMPath {
         let mut max_x = f32::NEG_INFINITY;
         let mut max_y = f32::NEG_INFINITY;
         for layer in &self.layers {
-            for pl in &layer.polylines {
-                for p in &pl.points {
-                    let x = p.x * scale + x_off;
-                    let y = p.y * scale + y_off;
-                    if x < min_x { min_x = x; }
-                    if y < min_y { min_y = y; }
-                    if x > max_x { max_x = x; }
-                    if y > max_y { max_y = y; }
+            for op in &layer.operations {
+                match op {
+                    FDMOperation::Travel { to } => {
+                        let x = to.x.get::<millimeter>() + x_off;
+                        let y = to.y.get::<millimeter>() + y_off;
+                        if x < min_x { min_x = x; }
+                        if y < min_y { min_y = y; }
+                        if x > max_x { max_x = x; }
+                        if y > max_y { max_y = y; }
+                    }
+                    FDMOperation::ExtrudeLinear { from, to, .. } => {
+                        for p in [from, to] {
+                            let x = p.x.get::<millimeter>() + x_off;
+                            let y = p.y.get::<millimeter>() + y_off;
+                            if x < min_x { min_x = x; }
+                            if y < min_y { min_y = y; }
+                            if x > max_x { max_x = x; }
+                            if y > max_y { max_y = y; }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
         let is_klipper = settings.flavor == GcodeFlavor::Klipper;
         if is_klipper && min_x.is_finite() && min_y.is_finite() && max_x.is_finite() && max_y.is_finite() {
-            let padding = 0.5 * settings.line_width_mm + 2.0; // bead half-width + safety
+            let padding = 2.0; // safety padding in mm
             let x0 = (min_x - padding) as f64;
             let y0 = (min_y - padding) as f64;
             let x1 = (max_x + padding) as f64;
@@ -301,14 +344,13 @@ impl FDMPath {
             out.push_str("G28 ; home all axes (optional for preview)\n");
         }
 
-        let travel_f = (settings.travel_speed_mm_s.max(1.0)) * 60.0; // mm/min
-        let print_f = (settings.print_speed_mm_s.max(1.0)) * 60.0; // mm/min
+        // Convert configured velocities (stored as SI m/s) into mm/min for F words
+        let travel_f = (settings.travel_speed.get::<meter_per_second>() * 1000.0).max(1.0) * 60.0; // mm/min
+        let print_f = (settings.print_speed.get::<meter_per_second>() * 1000.0).max(1.0) * 60.0; // mm/min
 
-        let a_fil = PI * 0.25 * settings.filament_diameter_mm * settings.filament_diameter_mm;
+        let a_fil = PI * 0.25 * settings.filament_diameter_mm * settings.filament_diameter_mm; // mm^2
 
         let mut e_abs: f32 = 0.0;
-        let mut current_z: f32 = f32::NAN;
-        let s = settings.mm_per_unit;
 
         // Precompute fan value (0-255) from percent
         let fan_s = ((settings.fan_percent.clamp(0.0, 100.0) / 100.0) * 255.0).round() as i32;
@@ -317,212 +359,118 @@ impl FDMPath {
         let exclude_name = "gcode_mesh_object";
         let mut exclude_started = false;
 
-        // Track last XY (in mm) for exact travel comparisons/emission
-        let mut last_xy_mm: Option<(f32, f32)> = None;
-        // Track last XY in world units for nearest-neighbor ordering math
-        let mut last_xy_world: Option<(f32, f32)> = None;
+        // Track last XYZ (in mm) for absolute emissions
+        let mut last_xyz_mm: Option<(f32, f32, f32)> = None;
         // Retraction state
         let mut is_retracted = false;
         // Precompute speeds
-        let retract_f = (settings.retract_speed_mm_s.max(1.0)) * 60.0;
-        let unretract_f = (settings.unretract_speed_mm_s.max(1.0)) * 60.0;
-        let zhop = settings.z_hop_mm.max(0.0);
-        let zhop_f = (settings.z_hop_speed_mm_s.max(1.0)) * 60.0;
+        let retract_f = (settings.retract_speed.get::<meter_per_second>() * 1000.0).max(1.0) * 60.0;
+        let unretract_f = (settings.unretract_speed.get::<meter_per_second>() * 1000.0).max(1.0) * 60.0;
         let use_retracts = settings.enable_retractions;
-
         for (li, layer) in self.layers.iter().enumerate() {
-            // Per-layer Z output: first layer uses configured first_layer_height, subsequent
-            // layers increment by regular layer_height from there.
-            let z_mm = if li == 0 {
-                settings.first_layer_height_mm
-            } else {
-                settings.first_layer_height_mm + (li as f32) * settings.layer_height_mm
-            };
-            if z_mm != current_z {
-                // Slicer-style layer change annotations
-                out.push_str("\n;LAYER_CHANGE\n");
-                out.push_str(&format!(";Z:{:.3}\n", z_mm));
-                let this_layer_h = if li == 0 { settings.first_layer_height_mm } else { settings.layer_height_mm };
-                out.push_str(&format!(";HEIGHT:{:.3}\n", this_layer_h));
-                out.push_str(";BEFORE_LAYER_CHANGE\n");
-                // Move to this layer's Z
-                out.push_str(&format!("G0 F{:.0} Z{:.3}\n", travel_f, z_mm));
-                out.push_str(";AFTER_LAYER_CHANGE\n");
+            // Slicer-style layer change annotations
+            out.push_str("\n;LAYER_CHANGE\n");
+            out.push_str(&format!(";LAYER:{}\n", li));
+            out.push_str(";BEFORE_LAYER_CHANGE\n");
+            out.push_str(";AFTER_LAYER_CHANGE\n");
 
-                // Optional reset extruder at each layer
-                if settings.reset_e_each_layer {
-                    out.push_str("G92 E0\n");
-                    e_abs = 0.0;
-                }
-
-                // Turn fan on after first layer if configured
-                if li >= 1 {
-                    if fan_s <= 0 { out.push_str("M107\n"); }
-                    else { out.push_str(&format!("M106 S{}\n", fan_s)); }
-                }
-
-                // Friendly comment for readability
-                out.push_str(&format!("; --- Layer {} at Z={:.3} mm ---\n", li, z_mm));
-                current_z = z_mm;
+            // Optional reset extruder at each layer
+            if settings.reset_e_each_layer {
+                out.push_str("G92 E0\n");
+                e_abs = 0.0;
             }
 
-            // Extrusion scale for this layer depends on its height
-            let this_layer_h = if li == 0 { settings.first_layer_height_mm } else { settings.layer_height_mm };
-            let a_bead = settings.line_width_mm * this_layer_h;
-            let k = if a_fil > 0.0 { (a_bead / a_fil) * settings.flow } else { 0.0 };
-
-            // Build path ordering (optionally nearest-neighbor with reversal)
-            let n_paths = layer.polylines.len();
-            if n_paths == 0 { continue; }
-            let mut used = vec![false; n_paths];
-            let mut order: Vec<(usize, bool)> = Vec::with_capacity(n_paths); // (index, reversed)
-            let mut cur_pos_world = last_xy_world; // seed with last endpoint from previous layer if available
-            if settings.nearest_neighbor_ordering {
-                for _ in 0..n_paths {
-                    // pick next unused by nearest endpoint to cur_pos (or the first unused if cur_pos is None)
-                    let mut best: Option<(usize, bool, f32)> = None; // (idx, rev, dist)
-                    for (i, pl) in layer.polylines.iter().enumerate() {
-                        if used[i] || pl.points.len() < 2 { continue; }
-                        let start = pl.points.first().unwrap();
-                        let end = pl.points.last().unwrap();
-                        if let Some((cx, cy)) = cur_pos_world {
-                            let d_start = ((start.x - cx)*(start.x - cx) + (start.y - cy)*(start.y - cy)).sqrt();
-                            let d_end = ((end.x - cx)*(end.x - cx) + (end.y - cy)*(end.y - cy)).sqrt();
-                            // choose closer end; rev=true means we will enter from end and go backwards
-                            let (rev, d) = if d_end < d_start { (true, d_end) } else { (false, d_start) };
-                            match best {
-                                None => best = Some((i, rev, d)),
-                                Some((_, _, bd)) => if d < bd { best = Some((i, rev, d)); },
-                            }
-                        } else {
-                            // No current position: prefer lower index to keep determinism
-                            match best {
-                                None => best = Some((i, false, 0.0)),
-                                Some(_) => {}
-                            }
-                        }
-                    }
-                    if let Some((bi, rev, _)) = best {
-                        used[bi] = true;
-                        // Update cur_pos to the exit point of this path
-                        let pl = &layer.polylines[bi];
-                        let (ex, ey) = if rev {
-                            let ept = pl.points.first().unwrap();
-                            (ept.x, ept.y)
-                        } else {
-                            let ept = pl.points.last().unwrap();
-                            (ept.x, ept.y)
-                        };
-                        order.push((bi, rev));
-                        cur_pos_world = Some((ex, ey));
-                    } else {
-                        break; // no more usable
-                    }
-                }
-            } else {
-                for i in 0..n_paths { order.push((i, false)); }
+            // Turn fan on after first layer if configured
+            if li >= 1 {
+                if fan_s <= 0 { out.push_str("M107\n"); }
+                else { out.push_str(&format!("M106 S{}\n", fan_s)); }
             }
 
             let mut layer_had_extrusion = false;
-
-            for (ord_idx, (pi, rev)) in order.into_iter().enumerate() {
-                let pl = &layer.polylines[pi];
-                if pl.points.len() < 2 { continue; }
-                // Emit EXCLUDE_OBJECT_START once, before the first toolpath of the object (Klipper only)
-                if is_klipper && !exclude_started {
-                    out.push_str(&format!("EXCLUDE_OBJECT_START NAME={}\n", exclude_name));
-                    exclude_started = true;
-                }
-
-                // Determine start and end points considering reversal
-                let (start_pt, end_pt) = if rev {
-                    (*pl.points.last().unwrap(), *pl.points.first().unwrap())
-                } else {
-                    (pl.points[0], *pl.points.last().unwrap())
-                };
-
-                // Travel to start (with optional retract and Z-hop)
-                let start_x = start_pt.x * s + x_off;
-                let start_y = start_pt.y * s + y_off;
-                let need_travel = match last_xy_mm { Some((lx, ly)) => ((start_x - lx).abs() + (start_y - ly).abs()) > 1e-6, None => true };
-                out.push_str(&format!(
-                    "; polyline {} (ord #{}) points={} radius={:.4}{}\n",
-                    pi, ord_idx, pl.points.len(), pl.radius, if rev { " (reversed)" } else { "" }
-                ));
-                if need_travel {
-                    if use_retracts && layer_had_extrusion && !is_retracted {
+            for op in &layer.operations {
+                match op {
+                    FDMOperation::Travel { to } => {
+                        let x = to.x.get::<millimeter>() + x_off;
+                        let y = to.y.get::<millimeter>() + y_off;
+                        let z = to.z.get::<millimeter>();
+                        // If we have extruded previously and retractions are enabled, retract before travel
+                        if use_retracts && layer_had_extrusion && !is_retracted {
+                            if settings.use_firmware_retract { out.push_str("G10 ; retract\n"); }
+                            else {
+                                let new_e = e_abs - settings.retract_length.get::<millimeter>().max(0.0);
+                                out.push_str(&format!("G1 F{:.0} E{:.5}\n", retract_f, new_e));
+                                e_abs = new_e;
+                            }
+                            is_retracted = true;
+                        }
+                        out.push_str(&format!("G0 F{:.0} X{:.3} Y{:.3} Z{:.3}\n", travel_f, x, y, z));
+                        last_xyz_mm = Some((x, y, z));
+                    }
+                    FDMOperation::ExtrudeLinear { from, to, volume } => {
+                        // Ensure at start position and unretracted
+                        let sx = from.x.get::<millimeter>() + x_off;
+                        let sy = from.y.get::<millimeter>() + y_off;
+                        let sz = from.z.get::<millimeter>();
+                        match last_xyz_mm {
+                            Some((lx, ly, lz)) => {
+                                if (lx - sx).abs() > 1e-6 || (ly - sy).abs() > 1e-6 || (lz - sz).abs() > 1e-6 {
+                                    out.push_str(&format!("G0 F{:.0} X{:.3} Y{:.3} Z{:.3}\n", travel_f, sx, sy, sz));
+                                }
+                            }
+                            None => {
+                                out.push_str(&format!("G0 F{:.0} X{:.3} Y{:.3} Z{:.3}\n", travel_f, sx, sy, sz));
+                            }
+                        }
+                        if use_retracts && is_retracted {
+                            if settings.use_firmware_retract { out.push_str("G11 ; unretract\n"); }
+                            else {
+                                let new_e = e_abs
+                                    + settings.retract_length.get::<millimeter>().max(0.0)
+                                    + settings.unretract_extra.get::<millimeter>().max(0.0);
+                                out.push_str(&format!("G1 F{:.0} E{:.5}\n", unretract_f, new_e));
+                                e_abs = new_e;
+                            }
+                            is_retracted = false;
+                        }
+                        let tx = to.x.get::<millimeter>() + x_off;
+                        let ty = to.y.get::<millimeter>() + y_off;
+                        let tz = to.z.get::<millimeter>();
+                        // Convert deposited volume to filament length (absolute E)
+                        let v = volume.get::<cubic_millimeter>(); // mm^3
+                        let e_inc = if a_fil > 0.0 { v / a_fil } else { 0.0 };
+                        e_abs += e_inc;
+                        out.push_str(&format!("G1 F{:.0} X{:.3} Y{:.3} Z{:.3} E{:.5}\n", print_f, tx, ty, tz, e_abs));
+                        last_xyz_mm = Some((tx, ty, tz));
+                        layer_had_extrusion = true;
+                    }
+                    FDMOperation::Dwell { duration } => {
+                        let secs = duration.get::<second>();
+                        if secs >= 1.0 {
+                            out.push_str(&format!("G4 S{:.3}\n", secs));
+                        } else {
+                            let ms = duration.get::<millisecond>();
+                            out.push_str(&format!("G4 P{:.0}\n", ms));
+                        }
+                    }
+                    FDMOperation::Retract { length } => {
                         if settings.use_firmware_retract { out.push_str("G10 ; retract\n"); }
                         else {
-                            let new_e = e_abs - settings.retract_mm.max(0.0);
+                            let new_e = e_abs - length.get::<millimeter>().max(0.0);
                             out.push_str(&format!("G1 F{:.0} E{:.5}\n", retract_f, new_e));
                             e_abs = new_e;
                         }
                         is_retracted = true;
                     }
-                    if zhop > 0.0 {
-                        out.push_str(&format!("G0 F{:.0} Z{:.3}\n", zhop_f, current_z + zhop));
-                    }
-                    out.push_str(&format!("G0 F{:.0} X{:.3} Y{:.3}\n", travel_f, start_x, start_y));
-                    if zhop > 0.0 {
-                        out.push_str(&format!("G0 F{:.0} Z{:.3}\n", zhop_f, current_z));
-                    }
-                } else {
-                    // Ensure we are exactly at start XY
-                    out.push_str(&format!("G0 F{:.0} X{:.3} Y{:.3}\n", travel_f, start_x, start_y));
-                }
-
-                // Unretract just before printing
-                if use_retracts && is_retracted {
-                    if settings.use_firmware_retract { out.push_str("G11 ; unretract\n"); }
-                    else {
-                        let new_e = e_abs + settings.retract_mm.max(0.0) + settings.unretract_extra_mm.max(0.0);
-                        out.push_str(&format!("G1 F{:.0} E{:.5}\n", unretract_f, new_e));
-                        e_abs = new_e;
-                    }
-                    is_retracted = false;
-                }
-
-                // Extrude along subsequent segments
-                out.push_str(&format!("G1 F{:.0}\n", print_f));
-                if rev {
-                    for w in pl.points.iter().rev().collect::<Vec<_>>().windows(2) {
-                        let a = *w[0];
-                        let b = *w[1];
-                        let dx = (b.x - a.x) * s;
-                        let dy = (b.y - a.y) * s;
-                        let seg_len = (dx * dx + dy * dy).sqrt();
-                        let e_inc = k * seg_len;
-                        e_abs += e_inc;
-                        out.push_str(&format!("G1 X{:.3} Y{:.3} E{:.5}\n", b.x * s + x_off, b.y * s + y_off, e_abs));
-                    }
-                } else {
-                    for w in pl.points.windows(2) {
-                        let a = w[0];
-                        let b = w[1];
-                        let dx = (b.x - a.x) * s;
-                        let dy = (b.y - a.y) * s;
-                        let seg_len = (dx * dx + dy * dy).sqrt();
-                        let e_inc = k * seg_len;
-                        e_abs += e_inc;
-                        out.push_str(&format!("G1 X{:.3} Y{:.3} E{:.5}\n", b.x * s + x_off, b.y * s + y_off, e_abs));
+                    FDMOperation::Unretract { length } => {
+                        if settings.use_firmware_retract { out.push_str("G11 ; unretract\n"); }
+                        else {
+                            let new_e = e_abs + length.get::<millimeter>().max(0.0) + settings.unretract_extra.get::<millimeter>().max(0.0);
+                            out.push_str(&format!("G1 F{:.0} E{:.5}\n", unretract_f, new_e));
+                            e_abs = new_e;
+                        }
+                        is_retracted = false;
                     }
                 }
-
-                // Update last XY to end point
-                last_xy_mm = Some((end_pt.x * s + x_off, end_pt.y * s + y_off));
-                last_xy_world = Some((end_pt.x, end_pt.y));
-                layer_had_extrusion = true;
-            }
-
-            // Retract at end of layer before Z move (if any next layer)
-            if use_retracts && layer_had_extrusion && !is_retracted {
-                if settings.use_firmware_retract { out.push_str("G10 ; retract\n"); }
-                else {
-                    let new_e = e_abs - settings.retract_mm.max(0.0);
-                    out.push_str(&format!("G1 F{:.0} E{:.5}\n", retract_f, new_e));
-                    e_abs = new_e;
-                }
-                is_retracted = true;
             }
         }
 
@@ -551,10 +499,19 @@ impl FDMPath {
         out
     }
     pub fn generate_splines(&self) -> Vec<Spline> {
+        // Convert volumetric linear extrusions to simple capsules for preview.
+        // Radius per segment is inferred assuming a round bead: V = pi * r^2 * L.
         let mut out = Vec::new();
         for (li, layer) in self.layers.iter().enumerate() {
-            for pl in &layer.polylines {
-                out.push(Spline { points: pl.points.clone(), radius: pl.radius, layer_index: li as u32 });
+            for op in &layer.operations {
+                if let FDMOperation::ExtrudeLinear { from, to, volume } = op {
+                    let a = from.to_vec3_mm();
+                    let b = to.to_vec3_mm();
+                    let l = (b - a).length().max(1e-6);
+                    let v = volume.get::<cubic_millimeter>();
+                    let r = (v / (PI * l)).sqrt().max(1e-4);
+                    out.push(Spline { points: vec![a, b], radius: r, layer_index: li as u32 });
+                }
             }
         }
         out
@@ -631,17 +588,12 @@ impl Default for GcodeFlavor { fn default() -> Self { GcodeFlavor::Klipper } }
 #[serde(default)]
 pub struct GcodeSettings {
     pub flavor: GcodeFlavor,
-    pub mm_per_unit: f32,          // world-space unit to millimeters scale
-    pub line_width_mm: f32,        // extrusion line width used for volumetric calc
-    pub layer_height_mm: f32,      // layer height used for volumetric calc
-    pub first_layer_height_mm: f32, // first layer height (mm), used for Z0 and extrusion
     pub filament_diameter_mm: f32, // input filament diameter
-    pub flow: f32,                 // multiplier (1.0 = 100%)
-    pub travel_speed_mm_s: f32,    // non-extruding move speed
-    pub print_speed_mm_s: f32,     // extruding move speed
+    pub travel_speed: Velocity,    // non-extruding move speed (SI m/s)
+    pub print_speed: Velocity,     // extruding move speed (SI m/s)
     // XY offset applied to all emitted coordinates (in mm)
-    pub x_offset_mm: f32,
-    pub y_offset_mm: f32,
+    pub x_offset: Length,
+    pub y_offset: Length,
     pub nozzle_temp_c: f32,        // nozzle temperature in Celsius (0 to skip)
     pub bed_temp_c: f32,           // bed temperature in Celsius (0 to skip)
     pub wait_for_temp: bool,       // use M109/M190 to wait for temps
@@ -656,12 +608,12 @@ pub struct GcodeSettings {
     // Travel/retraction and ordering
     pub enable_retractions: bool,     // gate for retraction and z-hop on travels
     pub use_firmware_retract: bool,   // if true, emit G10/G11; else use E-based absolute retractions
-    pub retract_mm: f32,              // retract distance (mm of filament)
-    pub unretract_extra_mm: f32,      // extra prime on unretract (mm)
-    pub retract_speed_mm_s: f32,      // retract speed (mm/s)
-    pub unretract_speed_mm_s: f32,    // unretract speed (mm/s)
-    pub z_hop_mm: f32,                // lift move amount during travels (mm)
-    pub z_hop_speed_mm_s: f32,        // z-hop speed (mm/s)
+    pub retract_length: Length,       // retract distance (filament axis)
+    pub unretract_extra: Length,      // extra prime on unretract
+    pub retract_speed: Velocity,      // retract speed (m/s)
+    pub unretract_speed: Velocity,    // unretract speed (m/s)
+    pub z_hop: Length,                // lift amount during travels
+    pub z_hop_speed: Velocity,        // z-hop speed (m/s)
     pub nearest_neighbor_ordering: bool, // greedily order paths by nearest start, allowing reversal
 }
 
@@ -669,16 +621,11 @@ impl Default for GcodeSettings {
     fn default() -> Self {
         Self {
             flavor: GcodeFlavor::Klipper,
-            mm_per_unit: 100.0,      // 1.0 scene unit = 100 mm
-            line_width_mm: 0.42,
-            layer_height_mm: 0.20,
-            first_layer_height_mm: 0.24,
             filament_diameter_mm: 1.75,
-            flow: 1.0,
-            travel_speed_mm_s: 150.0,
-            print_speed_mm_s: 60.0,
-            x_offset_mm: 110.0,
-            y_offset_mm: 110.0,
+            travel_speed: Velocity::new::<meter_per_second>(0.150), // 150 mm/s
+            print_speed: Velocity::new::<meter_per_second>(0.060),  // 60 mm/s
+            x_offset: Length::new::<millimeter>(110.0),
+            y_offset: Length::new::<millimeter>(110.0),
             nozzle_temp_c: 200.0,
             bed_temp_c: 60.0,
             wait_for_temp: true,
@@ -691,12 +638,12 @@ impl Default for GcodeSettings {
             klipper_hotend_param: "HOTEND0".to_string(),
             enable_retractions: false,
             use_firmware_retract: false,
-            retract_mm: 0.6,
-            unretract_extra_mm: 0.0,
-            retract_speed_mm_s: 35.0,
-            unretract_speed_mm_s: 30.0,
-            z_hop_mm: 0.0,
-            z_hop_speed_mm_s: 15.0,
+            retract_length: Length::new::<millimeter>(0.6),
+            unretract_extra: Length::new::<millimeter>(0.0),
+            retract_speed: Velocity::new::<meter_per_second>(0.035),
+            unretract_speed: Velocity::new::<meter_per_second>(0.030),
+            z_hop: Length::new::<millimeter>(0.0),
+            z_hop_speed: Velocity::new::<meter_per_second>(0.015),
             nearest_neighbor_ordering: false,
         }
     }

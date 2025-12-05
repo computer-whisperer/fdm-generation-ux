@@ -30,6 +30,9 @@ use winit::platform::web::{WindowExtWebSys, WindowAttributesExtWebSys};
 
 // Reuse shared types and shader from the library crate to avoid duplication
 use gcode_mesh::{Camera, Spline, SHADER_WGSL, GcodeSettings, GcodeFlavor};
+use uom::si::f32::{Length, Velocity};
+use uom::si::length::millimeter;
+use uom::si::velocity::meter_per_second;
 use gcode_mesh::generators::{
     GyroidOptions,
     HollowCubeOptions,
@@ -655,21 +658,15 @@ impl App {
         // Default to Gyroid generator with previous constants
         let generator = GeneratorKind::Gyroid;
         let mut gyroid_opts = GyroidOptions::default();
-        // Match previous constants
-        gyroid_opts.side = 1.0;
-        gyroid_opts.layer_height = 0.05;
-        gyroid_opts.line_radius = 0.006;
+        // Match previous constants (mm)
+        gyroid_opts.side = Length::new::<millimeter>(1.0);
+        gyroid_opts.layer_height = Length::new::<millimeter>(0.05);
+        gyroid_opts.line_width = Length::new::<millimeter>(0.012);
         gyroid_opts.density = 2.0;
         gyroid_opts.iso_level = 0.0;
         let hollow_opts = HollowCubeOptions::default();
         let random_opts = RandomLinesOptions::default();
         let mut wavy_opts = WavyPoissonOptions::default();
-        // Mirror common defaults to keep visual scale similar
-        wavy_opts.side_x = 1.0;
-        wavy_opts.side_y = 1.0;
-        wavy_opts.side_z = 1.0;
-        wavy_opts.layer_height = 0.05;
-        wavy_opts.line_radius = 0.006;
 
         // Channel for regeneration results
         let (regen_tx, regen_rx) = mpsc::channel::<RegenResult>();
@@ -933,9 +930,30 @@ impl App {
             match self.generator {
                 GeneratorKind::Gyroid => {
                     ui.label("Gyroid options");
-                    regen_needed |= ui.add(egui::Slider::new(&mut self.gyroid_opts.side, 0.2..=50.0).text("side")).changed();
-                    regen_needed |= ui.add(egui::Slider::new(&mut self.gyroid_opts.layer_height, 0.01..=0.3).text("layer height")).changed();
-                    regen_needed |= ui.add(egui::Slider::new(&mut self.gyroid_opts.line_radius, 0.001..=0.5).text("line radius")).changed();
+                    // side (mm)
+                    {
+                        let mut v = self.gyroid_opts.side.get::<millimeter>();
+                        if ui.add(egui::Slider::new(&mut v, 0.2..=50.0).text("side (mm)")).changed() {
+                            self.gyroid_opts.side = Length::new::<millimeter>(v);
+                            regen_needed = true;
+                        }
+                    }
+                    // layer height (mm)
+                    {
+                        let mut v = self.gyroid_opts.layer_height.get::<millimeter>();
+                        if ui.add(egui::Slider::new(&mut v, 0.01..=0.3).text("layer height (mm)")).changed() {
+                            self.gyroid_opts.layer_height = Length::new::<millimeter>(v);
+                            regen_needed = true;
+                        }
+                    }
+                    // line width (mm)
+                    {
+                        let mut v = self.gyroid_opts.line_width.get::<millimeter>();
+                        if ui.add(egui::Slider::new(&mut v, 0.01..=2.0).logarithmic(true).text("line width (mm)")).changed() {
+                            self.gyroid_opts.line_width = Length::new::<millimeter>(v);
+                            regen_needed = true;
+                        }
+                    }
                     regen_needed |= ui.add(egui::Slider::new(&mut self.gyroid_opts.density, 0.5..=6.0).text("density")).changed();
                     regen_needed |= ui.add(egui::Slider::new(&mut self.gyroid_opts.iso_level, -1.0..=1.0).text("iso level")).changed();
                     // Optional: resolution for the marching squares grid
@@ -964,37 +982,85 @@ impl App {
                         ui.label("Top/Bottom face fill");
                         ui.label("When Bottom/Top are enabled, generate parallel lines. Overlap extends lines to intersect side faces.");
                         let mut changed = false;
-                        // spacing in scene units, clamp to a practical range
-                        let max_spacing = self.gyroid_opts.side.max(0.001);
-                        let mut spacing = self.gyroid_opts.face_fill_spacing;
-                        changed |= ui.add(egui::Slider::new(&mut spacing, 0.001..=max_spacing).logarithmic(true).text("face fill spacing")).changed();
-                        if changed { self.gyroid_opts.face_fill_spacing = spacing; }
-                        // overlap in scene units, max at 25% of side
-                        let mut overlap = self.gyroid_opts.face_overlap;
-                        let max_ol = 0.25 * self.gyroid_opts.side;
-                        changed |= ui.add(egui::Slider::new(&mut overlap, 0.0..=max_ol).text("face overlap")).changed();
-                        if changed { self.gyroid_opts.face_overlap = overlap; }
+                        // spacing (mm), clamp to a practical range
+                        let max_spacing = self.gyroid_opts.side.get::<millimeter>().max(0.001);
+                        let mut spacing = self.gyroid_opts.face_fill_spacing.get::<millimeter>();
+                        changed |= ui.add(egui::Slider::new(&mut spacing, 0.001..=max_spacing).logarithmic(true).text("face fill spacing (mm)")).changed();
+                        if changed { self.gyroid_opts.face_fill_spacing = Length::new::<millimeter>(spacing); }
+                        // overlap (mm), max at 25% of side
+                        let mut overlap = self.gyroid_opts.face_overlap.get::<millimeter>();
+                        let max_ol = 0.25 * self.gyroid_opts.side.get::<millimeter>();
+                        changed |= ui.add(egui::Slider::new(&mut overlap, 0.0..=max_ol).text("face overlap (mm)")).changed();
+                        if changed { self.gyroid_opts.face_overlap = Length::new::<millimeter>(overlap); }
                         if changed { regen_needed = true; }
                     });
                 }
                 GeneratorKind::HollowCube => {
                     ui.label("Hollow cube options");
-                    regen_needed |= ui.add(egui::Slider::new(&mut self.hollow_opts.side, 0.2..=5.0).text("side")).changed();
-                    regen_needed |= ui.add(egui::Slider::new(&mut self.hollow_opts.layer_height, 0.01..=0.3).text("layer height")).changed();
-                    regen_needed |= ui.add(egui::Slider::new(&mut self.hollow_opts.line_radius, 0.001..=0.05).text("line radius")).changed();
+                    {
+                        let mut v = self.hollow_opts.side.get::<millimeter>();
+                        if ui.add(egui::Slider::new(&mut v, 0.2..=5.0).text("side (mm)")).changed() {
+                            self.hollow_opts.side = Length::new::<millimeter>(v);
+                            regen_needed = true;
+                        }
+                    }
+                    {
+                        let mut v = self.hollow_opts.layer_height.get::<millimeter>();
+                        if ui.add(egui::Slider::new(&mut v, 0.01..=0.3).text("layer height (mm)")).changed() {
+                            self.hollow_opts.layer_height = Length::new::<millimeter>(v);
+                            regen_needed = true;
+                        }
+                    }
+                    {
+                        let mut v = self.hollow_opts.line_width.get::<millimeter>();
+                        if ui.add(egui::Slider::new(&mut v, 0.01..=2.0).logarithmic(true).text("line width (mm)")).changed() {
+                            self.hollow_opts.line_width = Length::new::<millimeter>(v);
+                            regen_needed = true;
+                        }
+                    }
                 }
                 GeneratorKind::RandomLines => {
                     ui.label("Random lines (Poisson) options");
                     ui.label("Rectangular prism size");
-                    regen_needed |= ui.add(egui::Slider::new(&mut self.random_opts.side_x, 0.2..=50.0).text("size X")).changed();
-                    regen_needed |= ui.add(egui::Slider::new(&mut self.random_opts.side_y, 0.2..=50.0).text("size Y")).changed();
-                    regen_needed |= ui.add(egui::Slider::new(&mut self.random_opts.side_z, 0.05..=50.0).text("size Z")).changed();
+                    {
+                        let mut v = self.random_opts.side_x.get::<millimeter>();
+                        if ui.add(egui::Slider::new(&mut v, 0.2..=50.0).text("size X (mm)")).changed() {
+                            self.random_opts.side_x = Length::new::<millimeter>(v);
+                            regen_needed = true;
+                        }
+                    }
+                    {
+                        let mut v = self.random_opts.side_y.get::<millimeter>();
+                        if ui.add(egui::Slider::new(&mut v, 0.2..=50.0).text("size Y (mm)")).changed() {
+                            self.random_opts.side_y = Length::new::<millimeter>(v);
+                            regen_needed = true;
+                        }
+                    }
+                    {
+                        let mut v = self.random_opts.side_z.get::<millimeter>();
+                        if ui.add(egui::Slider::new(&mut v, 0.05..=50.0).text("size Z (mm)")).changed() {
+                            self.random_opts.side_z = Length::new::<millimeter>(v);
+                            regen_needed = true;
+                        }
+                    }
                     ui.separator();
-                    regen_needed |= ui.add(egui::Slider::new(&mut self.random_opts.layer_height, 0.01..=0.3).text("layer height")).changed();
-                    regen_needed |= ui.add(egui::Slider::new(&mut self.random_opts.line_radius, 0.001..=0.5).text("line radius")).changed();
-                    // Density: expected lines per 1.0 unit along the injected axis
+                    {
+                        let mut v = self.random_opts.layer_height.get::<millimeter>();
+                        if ui.add(egui::Slider::new(&mut v, 0.01..=0.3).text("layer height (mm)")).changed() {
+                            self.random_opts.layer_height = Length::new::<millimeter>(v);
+                            regen_needed = true;
+                        }
+                    }
+                    {
+                        let mut v = self.random_opts.line_width.get::<millimeter>();
+                        if ui.add(egui::Slider::new(&mut v, 0.01..=2.0).logarithmic(true).text("line width (mm)")).changed() {
+                            self.random_opts.line_width = Length::new::<millimeter>(v);
+                            regen_needed = true;
+                        }
+                    }
+                    // Density: expected lines per mm along the injected axis
                     let mut dens = self.random_opts.density;
-                    if ui.add(egui::Slider::new(&mut dens, 0.1..=400.0).logarithmic(true).text("density (lines/unit)")).changed() {
+                    if ui.add(egui::Slider::new(&mut dens, 0.1..=400.0).logarithmic(true).text("density (lines/mm)")).changed() {
                         self.random_opts.density = dens;
                         regen_needed = true;
                     }
@@ -1031,31 +1097,61 @@ impl App {
                         ui.label("Top/Bottom face fill");
                         ui.label("When Bottom/Top are enabled, generate parallel lines. Overlap extends lines to intersect side faces.");
                         let mut changed = false;
-                        // spacing
-                        let max_spacing = self.random_opts.side_x.max(self.random_opts.side_y).max(0.001);
-                        let mut spacing = self.random_opts.face_fill_spacing;
-                        changed |= ui.add(egui::Slider::new(&mut spacing, 0.001..=max_spacing).logarithmic(true).text("face fill spacing")).changed();
-                        if changed { self.random_opts.face_fill_spacing = spacing; }
-                        // overlap
-                        let mut overlap = self.random_opts.face_overlap;
-                        let max_ol = 0.25 * self.random_opts.side_x.max(self.random_opts.side_y);
-                        changed |= ui.add(egui::Slider::new(&mut overlap, 0.0..=max_ol).text("face overlap")).changed();
-                        if changed { self.random_opts.face_overlap = overlap; }
+                        // spacing (mm)
+                        let max_spacing = self.random_opts.side_x.get::<millimeter>().max(self.random_opts.side_y.get::<millimeter>()).max(0.001);
+                        let mut spacing = self.random_opts.face_fill_spacing.get::<millimeter>();
+                        changed |= ui.add(egui::Slider::new(&mut spacing, 0.001..=max_spacing).logarithmic(true).text("face fill spacing (mm)")).changed();
+                        if changed { self.random_opts.face_fill_spacing = Length::new::<millimeter>(spacing); }
+                        // overlap (mm)
+                        let mut overlap = self.random_opts.face_overlap.get::<millimeter>();
+                        let max_ol = 0.25 * self.random_opts.side_x.get::<millimeter>().max(self.random_opts.side_y.get::<millimeter>());
+                        changed |= ui.add(egui::Slider::new(&mut overlap, 0.0..=max_ol).text("face overlap (mm)")).changed();
+                        if changed { self.random_opts.face_overlap = Length::new::<millimeter>(overlap); }
                         if changed { regen_needed = true; }
                     });
                 }
                 GeneratorKind::WavyPoisson => {
                     ui.label("Wavy edges (Poisson) options");
-                    // Size and basic geometry
-                    regen_needed |= ui.add(egui::Slider::new(&mut self.wavy_opts.side_x, 0.2..=50.0).text("size X")).changed();
-                    regen_needed |= ui.add(egui::Slider::new(&mut self.wavy_opts.side_y, 0.2..=50.0).text("size Y")).changed();
-                    regen_needed |= ui.add(egui::Slider::new(&mut self.wavy_opts.side_z, 0.05..=50.0).text("size Z")).changed();
-                    regen_needed |= ui.add(egui::Slider::new(&mut self.wavy_opts.layer_height, 0.01..=0.3).text("layer height")).changed();
-                    regen_needed |= ui.add(egui::Slider::new(&mut self.wavy_opts.line_radius, 0.001..=0.5).text("line radius")).changed();
+                    // Size and basic geometry (mm)
+                    {
+                        let mut v = self.wavy_opts.side_x.get::<millimeter>();
+                        if ui.add(egui::Slider::new(&mut v, 0.2..=50.0).text("size X (mm)")).changed() {
+                            self.wavy_opts.side_x = Length::new::<millimeter>(v);
+                            regen_needed = true;
+                        }
+                    }
+                    {
+                        let mut v = self.wavy_opts.side_y.get::<millimeter>();
+                        if ui.add(egui::Slider::new(&mut v, 0.2..=50.0).text("size Y (mm)")).changed() {
+                            self.wavy_opts.side_y = Length::new::<millimeter>(v);
+                            regen_needed = true;
+                        }
+                    }
+                    {
+                        let mut v = self.wavy_opts.side_z.get::<millimeter>();
+                        if ui.add(egui::Slider::new(&mut v, 0.05..=50.0).text("size Z (mm)")).changed() {
+                            self.wavy_opts.side_z = Length::new::<millimeter>(v);
+                            regen_needed = true;
+                        }
+                    }
+                    {
+                        let mut v = self.wavy_opts.layer_height.get::<millimeter>();
+                        if ui.add(egui::Slider::new(&mut v, 0.01..=0.3).text("layer height (mm)")).changed() {
+                            self.wavy_opts.layer_height = Length::new::<millimeter>(v);
+                            regen_needed = true;
+                        }
+                    }
+                    {
+                        let mut v = self.wavy_opts.line_width.get::<millimeter>();
+                        if ui.add(egui::Slider::new(&mut v, 0.01..=2.0).logarithmic(true).text("line width (mm)")).changed() {
+                            self.wavy_opts.line_width = Length::new::<millimeter>(v);
+                            regen_needed = true;
+                        }
+                    }
 
                     // Poisson parameters
                     let mut dens = self.wavy_opts.density;
-                    let changed = ui.add(egui::Slider::new(&mut dens, 0.01..=400.0).logarithmic(true).text("density (lines/unit)")).changed();
+                    let changed = ui.add(egui::Slider::new(&mut dens, 0.01..=400.0).logarithmic(true).text("density (lines/mm) ")).changed();
                     if changed { self.wavy_opts.density = dens; regen_needed = true; }
                     let mut seed_u64 = self.wavy_opts.seed;
                     if ui.add(egui::DragValue::new(&mut seed_u64).speed(1.0).clamp_range(0..=u64::MAX).prefix("seed ")).changed() {
@@ -1064,8 +1160,14 @@ impl App {
 
                     ui.separator();
                     ui.label("Sinusoidal edge parameters");
-                    regen_needed |= ui.add(egui::Slider::new(&mut self.wavy_opts.amplitude, 0.0..=50.0).text("amplitude (mm)")).changed();
-                    // frequencies in cycles per unit along X and Y
+                    {
+                        let mut v = self.wavy_opts.amplitude.get::<millimeter>();
+                        if ui.add(egui::Slider::new(&mut v, 0.0..=50.0).text("amplitude (mm)")).changed() {
+                            self.wavy_opts.amplitude = Length::new::<millimeter>(v);
+                            regen_needed = true;
+                        }
+                    }
+                    // frequencies in cycles per mm along X and Y
                     regen_needed |= ui.add(egui::Slider::new(&mut self.wavy_opts.freq_x_cyc_per_unit, 0.0..=50.0).logarithmic(true).text("freq X (cycles/mm)")).changed();
                     regen_needed |= ui.add(egui::Slider::new(&mut self.wavy_opts.freq_y_cyc_per_unit, 0.0..=50.0).logarithmic(true).text("freq Y (cycles/mm)")).changed();
                     regen_needed |= ui.add(egui::Slider::new(&mut self.wavy_opts.vert_phase_cyc_per_unit, -2.0..=2.0).text("vertical phase (turns/mm)")).changed();
@@ -1080,14 +1182,14 @@ impl App {
                             any_changed |= ui.checkbox(&mut self.wavy_opts.perimeter_top, "Top (+Z)").changed();
                         });
                         ui.label("Solid layers are filled with sinusoidal stripes matching edge params.");
-                        let max_spacing = self.wavy_opts.side_x.max(self.wavy_opts.side_y).max(0.001);
-                        let mut spacing = self.wavy_opts.face_fill_spacing;
-                        let ch = ui.add(egui::Slider::new(&mut spacing, 0.001..=max_spacing).logarithmic(true).text("stripe spacing")).changed();
-                        if ch { self.wavy_opts.face_fill_spacing = spacing; any_changed = true; }
-                        let mut overlap = self.wavy_opts.face_overlap;
-                        let max_ol = 0.25 * self.wavy_opts.side_x.max(self.wavy_opts.side_y);
-                        let ch2 = ui.add(egui::Slider::new(&mut overlap, 0.0..=max_ol).text("overlap")).changed();
-                        if ch2 { self.wavy_opts.face_overlap = overlap; any_changed = true; }
+                        let max_spacing = self.wavy_opts.side_x.get::<millimeter>().max(self.wavy_opts.side_y.get::<millimeter>()).max(0.001);
+                        let mut spacing = self.wavy_opts.face_fill_spacing.get::<millimeter>();
+                        let ch = ui.add(egui::Slider::new(&mut spacing, 0.001..=max_spacing).logarithmic(true).text("stripe spacing (mm)")).changed();
+                        if ch { self.wavy_opts.face_fill_spacing = Length::new::<millimeter>(spacing); any_changed = true; }
+                        let mut overlap = self.wavy_opts.face_overlap.get::<millimeter>();
+                        let max_ol = 0.25 * self.wavy_opts.side_x.get::<millimeter>().max(self.wavy_opts.side_y.get::<millimeter>());
+                        let ch2 = ui.add(egui::Slider::new(&mut overlap, 0.0..=max_ol).text("overlap (mm)")).changed();
+                        if ch2 { self.wavy_opts.face_overlap = Length::new::<millimeter>(overlap); any_changed = true; }
                         if any_changed { regen_needed = true; }
                     });
 
@@ -1145,45 +1247,38 @@ impl App {
                             ui.selectable_value(&mut s.flavor, GcodeFlavor::Marlin, "Marlin");
                         });
                 });
-                ui.horizontal(|ui| {
-                    ui.label("Scene scale (mm per unit)");
-                    ui.add(egui::DragValue::new(&mut s.mm_per_unit).speed(1.0).clamp_range(0.01..=10000.0));
-                });
+                // Units are now explicit (mm) via uom in the generation path; scene scaling removed.
                 ui.horizontal(|ui| {
                     ui.label("X offset (mm)");
-                    ui.add(egui::DragValue::new(&mut s.x_offset_mm).speed(1.0).clamp_range(-1000.0..=1000.0));
+                    let mut x_mm = s.x_offset.get::<millimeter>();
+                    let changed = ui.add(egui::DragValue::new(&mut x_mm).speed(1.0).clamp_range(-1000.0..=1000.0)).changed();
+                    if changed { s.x_offset = Length::new::<millimeter>(x_mm); }
                 });
                 ui.horizontal(|ui| {
                     ui.label("Y offset (mm)");
-                    ui.add(egui::DragValue::new(&mut s.y_offset_mm).speed(1.0).clamp_range(-1000.0..=1000.0));
+                    let mut y_mm = s.y_offset.get::<millimeter>();
+                    let changed = ui.add(egui::DragValue::new(&mut y_mm).speed(1.0).clamp_range(-1000.0..=1000.0)).changed();
+                    if changed { s.y_offset = Length::new::<millimeter>(y_mm); }
                 });
-                ui.horizontal(|ui| {
-                    ui.label("Line width (mm)");
-                    ui.add(egui::DragValue::new(&mut s.line_width_mm).speed(0.01).clamp_range(0.05..=2.0));
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Layer height (mm)");
-                    ui.add(egui::DragValue::new(&mut s.layer_height_mm).speed(0.01).clamp_range(0.02..=1.0));
-                });
-                ui.horizontal(|ui| {
-                    ui.label("First layer height (mm)");
-                    ui.add(egui::DragValue::new(&mut s.first_layer_height_mm).speed(0.01).clamp_range(0.02..=1.0));
-                });
+                // Volumetric extrusion is determined in FDMPath operations; legacy line width/height removed.
                 ui.horizontal(|ui| {
                     ui.label("Filament diameter (mm)");
                     ui.add(egui::DragValue::new(&mut s.filament_diameter_mm).speed(0.01).clamp_range(0.5..=3.0));
                 });
-                ui.horizontal(|ui| {
-                    ui.label("Flow");
-                    ui.add(egui::DragValue::new(&mut s.flow).speed(0.01).clamp_range(0.1..=2.0));
-                });
+                // Flow multiplier removed in favor of explicit volumes per operation.
                 ui.horizontal(|ui| {
                     ui.label("Travel speed (mm/s)");
-                    ui.add(egui::DragValue::new(&mut s.travel_speed_mm_s).speed(1.0).clamp_range(1.0..=500.0));
+                    let mut v_mm_s = s.travel_speed.get::<meter_per_second>() * 1000.0;
+                    if ui.add(egui::DragValue::new(&mut v_mm_s).speed(1.0).clamp_range(1.0..=500.0)).changed() {
+                        s.travel_speed = Velocity::new::<meter_per_second>(v_mm_s / 1000.0);
+                    }
                 });
                 ui.horizontal(|ui| {
                     ui.label("Print speed (mm/s)");
-                    ui.add(egui::DragValue::new(&mut s.print_speed_mm_s).speed(1.0).clamp_range(1.0..=300.0));
+                    let mut v_mm_s = s.print_speed.get::<meter_per_second>() * 1000.0;
+                    if ui.add(egui::DragValue::new(&mut v_mm_s).speed(1.0).clamp_range(1.0..=300.0)).changed() {
+                        s.print_speed = Velocity::new::<meter_per_second>(v_mm_s / 1000.0);
+                    }
                 });
 
                 ui.separator();
@@ -1245,28 +1340,46 @@ impl App {
                         if !s.use_firmware_retract {
                             ui.horizontal(|ui| {
                                 ui.label("Retract (mm)");
-                                ui.add(egui::DragValue::new(&mut s.retract_mm).speed(0.05).clamp_range(0.0..=10.0));
+                                let mut v = s.retract_length.get::<millimeter>();
+                                if ui.add(egui::DragValue::new(&mut v).speed(0.05).clamp_range(0.0..=10.0)).changed() {
+                                    s.retract_length = Length::new::<millimeter>(v);
+                                }
                             });
                             ui.horizontal(|ui| {
                                 ui.label("Unretract extra (mm)");
-                                ui.add(egui::DragValue::new(&mut s.unretract_extra_mm).speed(0.05).clamp_range(0.0..=2.0));
+                                let mut v = s.unretract_extra.get::<millimeter>();
+                                if ui.add(egui::DragValue::new(&mut v).speed(0.05).clamp_range(0.0..=2.0)).changed() {
+                                    s.unretract_extra = Length::new::<millimeter>(v);
+                                }
                             });
                             ui.horizontal(|ui| {
                                 ui.label("Retract speed (mm/s)");
-                                ui.add(egui::DragValue::new(&mut s.retract_speed_mm_s).speed(1.0).clamp_range(1.0..=200.0));
+                                let mut v_mm_s = s.retract_speed.get::<meter_per_second>() * 1000.0;
+                                if ui.add(egui::DragValue::new(&mut v_mm_s).speed(1.0).clamp_range(1.0..=200.0)).changed() {
+                                    s.retract_speed = Velocity::new::<meter_per_second>(v_mm_s / 1000.0);
+                                }
                             });
                             ui.horizontal(|ui| {
                                 ui.label("Unretract speed (mm/s)");
-                                ui.add(egui::DragValue::new(&mut s.unretract_speed_mm_s).speed(1.0).clamp_range(1.0..=200.0));
+                                let mut v_mm_s = s.unretract_speed.get::<meter_per_second>() * 1000.0;
+                                if ui.add(egui::DragValue::new(&mut v_mm_s).speed(1.0).clamp_range(1.0..=200.0)).changed() {
+                                    s.unretract_speed = Velocity::new::<meter_per_second>(v_mm_s / 1000.0);
+                                }
                             });
                         }
                         ui.horizontal(|ui| {
                             ui.label("Z hop (mm)");
-                            ui.add(egui::DragValue::new(&mut s.z_hop_mm).speed(0.05).clamp_range(0.0..=2.0));
+                            let mut v = s.z_hop.get::<millimeter>();
+                            if ui.add(egui::DragValue::new(&mut v).speed(0.05).clamp_range(0.0..=2.0)).changed() {
+                                s.z_hop = Length::new::<millimeter>(v);
+                            }
                         });
                         ui.horizontal(|ui| {
                             ui.label("Z hop speed (mm/s)");
-                            ui.add(egui::DragValue::new(&mut s.z_hop_speed_mm_s).speed(1.0).clamp_range(1.0..=200.0));
+                            let mut v_mm_s = s.z_hop_speed.get::<meter_per_second>() * 1000.0;
+                            if ui.add(egui::DragValue::new(&mut v_mm_s).speed(1.0).clamp_range(1.0..=200.0)).changed() {
+                                s.z_hop_speed = Velocity::new::<meter_per_second>(v_mm_s / 1000.0);
+                            }
                         });
                     }
                 });
@@ -1303,15 +1416,7 @@ impl App {
                         GeneratorKind::Gyroid => generate_gyroid_cube_with(&self.gyroid_opts),
                         GeneratorKind::HollowCube => generate_hollow_cube_with(&self.hollow_opts),
                         GeneratorKind::RandomLines => generate_random_lines_cube_with(&self.random_opts),
-                        GeneratorKind::WavyPoisson => {
-                            // Interpret frequencies as cycles per mm: convert to cycles per scene unit
-                            let mut w = self.wavy_opts.clone();
-                            let mmu = self.gcode_settings.mm_per_unit.max(1e-6);
-                            w.freq_x_cyc_per_unit *= mmu;
-                            w.freq_y_cyc_per_unit *= mmu;
-                            w.vert_phase_cyc_per_unit *= mmu;
-                            generate_wavy_poisson_cube_with(&w)
-                        }
+                        GeneratorKind::WavyPoisson => generate_wavy_poisson_cube_with(&self.wavy_opts),
                     };
                     let g = path.to_gcode(&self.gcode_settings);
 
@@ -1419,7 +1524,6 @@ impl App {
         let hollow_opts = self.hollow_opts.clone();
         let random_opts = self.random_opts.clone();
         let wavy_opts = self.wavy_opts.clone();
-        let mmu_current = self.gcode_settings.mm_per_unit.max(1e-6);
         let tx = self.regen_tx.clone();
 
         #[cfg(not(target_arch = "wasm32"))]
@@ -1434,15 +1538,7 @@ impl App {
                     GeneratorKind::Gyroid => generate_gyroid_cube_with(&gyroid_opts),
                     GeneratorKind::HollowCube => generate_hollow_cube_with(&hollow_opts),
                     GeneratorKind::RandomLines => generate_random_lines_cube_with(&random_opts),
-                    GeneratorKind::WavyPoisson => {
-                        let mut w = wavy_opts.clone();
-                        // Convert UI units to scene units
-                        w.amplitude = w.amplitude / mmu_current;          // mm -> units
-                        w.freq_x_cyc_per_unit *= mmu_current;             // cycles/mm -> cycles/unit
-                        w.freq_y_cyc_per_unit *= mmu_current;
-                        w.vert_phase_cyc_per_unit *= mmu_current;         // turns/mm -> turns/unit
-                        generate_wavy_poisson_cube_with(&w)
-                    }
+                    GeneratorKind::WavyPoisson => generate_wavy_poisson_cube_with(&wavy_opts),
                 };
                 let splines = path.generate_splines();
                 if flag.load(Ordering::Relaxed) { return; }
@@ -1490,15 +1586,7 @@ impl App {
                 GeneratorKind::Gyroid => generate_gyroid_cube_with(&gyroid_opts),
                 GeneratorKind::HollowCube => generate_hollow_cube_with(&hollow_opts),
                 GeneratorKind::RandomLines => generate_random_lines_cube_with(&random_opts),
-                GeneratorKind::WavyPoisson => {
-                    let mut w = wavy_opts.clone();
-                    let mmu = mmu_current;
-                    w.amplitude = w.amplitude / mmu;
-                    w.freq_x_cyc_per_unit *= mmu;
-                    w.freq_y_cyc_per_unit *= mmu;
-                    w.vert_phase_cyc_per_unit *= mmu;
-                    generate_wavy_poisson_cube_with(&w)
-                }
+                GeneratorKind::WavyPoisson => generate_wavy_poisson_cube_with(&wavy_opts),
             };
             let splines = path.generate_splines();
             let _ = tx.send(RegenResult { id, splines });
@@ -1519,14 +1607,7 @@ impl App {
             GeneratorKind::Gyroid => generate_gyroid_cube_with(&self.gyroid_opts),
             GeneratorKind::HollowCube => generate_hollow_cube_with(&self.hollow_opts),
             GeneratorKind::RandomLines => generate_random_lines_cube_with(&self.random_opts),
-            GeneratorKind::WavyPoisson => {
-                let mut w = self.wavy_opts.clone();
-                let mmu = self.gcode_settings.mm_per_unit.max(1e-6);
-                w.freq_x_cyc_per_unit *= mmu;
-                w.freq_y_cyc_per_unit *= mmu;
-                w.vert_phase_cyc_per_unit *= mmu;
-                generate_wavy_poisson_cube_with(&w)
-            }
+            GeneratorKind::WavyPoisson => generate_wavy_poisson_cube_with(&self.wavy_opts),
         };
         let splines = path.generate_splines();
         self.apply_splines(splines);

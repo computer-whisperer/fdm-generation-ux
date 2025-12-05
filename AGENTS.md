@@ -77,6 +77,14 @@ Backlog (lightweight, non‑binding)
 
 Agent Log (append new entries below this line, cull/summarize old entries when it gets lengthy)
 
+2025‑12‑04 22:26 local — Junie (gpt‑5‑2025‑08‑07)
+ - Goal: Expose line width in generator option panels and remove now‑unused line radius fields per UOM refactor.
+ - Changes:
+   - src/generators.rs: Removed `line_radius` from `HollowCubeOptions`, `GyroidOptions`, `RandomLinesOptions`, `WavyPoissonOptions`. All volumetric calculations now use `line_width` exclusively; preview radii set to `0.5 * line_width` where needed. Legacy convenience fns map `line_radius` args → `line_width = 2*radius` for compatibility.
+   - src/main.rs: UI panels updated to show “line width (mm)” sliders for Gyroid, HollowCube, RandomLines, and WavyPoisson; removed “line radius” controls. Initialization updated to default `line_width = 0.012 mm`.
+ - Notes: Build and tests pass (`cargo test`). No behavioral change to volumes; visualization continues to infer cylindrical radius from per‑segment volume for preview.
+ - Next suggestions: Add input hints explaining that width/height are used to compute volume at generation time; consider linking face fill spacing/overlap defaults to `line_width` dynamically.
+
 2025‑12‑04 14:49 local — Junie (gpt‑5‑2025‑08‑07)
  - Goal: Ensure bottom/top solid layers contain only sinusoidal stripes with no orthogonal borders crossing them in the WavyPoisson generator.
  - Changes:

@@ -1,6 +1,38 @@
 use glam::Vec3;
+use crate::{FDMPath, FDMLayer, FDMOperation, Point3};
+use uom::si::f32::{Volume, Length};
+use uom::si::volume::cubic_millimeter;
+use uom::si::length::millimeter;
 
-use crate::{FDMPath, FDMLayer, Polyline};
+// Local lightweight polyline used internally by generators; converted to operations at the end.
+#[derive(Clone, Debug)]
+struct Polyline {
+    points: Vec<Vec3>,
+    radius: f32, // preview radius in mm (for visualization only)
+}
+
+fn polylines_to_ops(polys: &[Polyline], line_width_mm: f32, layer_height_mm: f32) -> Vec<FDMOperation> {
+    let mut ops = Vec::new();
+    for pl in polys {
+        if pl.points.len() < 2 { continue; }
+        let a0 = pl.points[0];
+        ops.push(FDMOperation::Travel { to: Point3::new_mm(a0.x, a0.y, a0.z) });
+        for w in pl.points.windows(2) {
+            let a = w[0];
+            let b = w[1];
+            let len = (b - a).length();
+            // Volumetric deposition: rectangular bead approximation V = L * W * H
+            let v_mm3 = len * line_width_mm.max(0.0) * layer_height_mm.max(0.0);
+            let vol = Volume::new::<cubic_millimeter>(v_mm3);
+            ops.push(FDMOperation::ExtrudeLinear {
+                from: Point3::new_mm(a.x, a.y, a.z),
+                to: Point3::new_mm(b.x, b.y, b.z),
+                volume: vol,
+            });
+        }
+    }
+    ops
+}
 
 // A lightweight trait for future extension. Current UI can switch by enum.
 pub trait Generator {
@@ -11,91 +43,93 @@ pub trait Generator {
 
 #[derive(Clone, Debug)]
 pub struct HollowCubeOptions {
-    pub side: f32,
-    pub layer_height: f32,
-    pub line_radius: f32,
+    pub side: Length,
+    pub layer_height: Length,
+    pub line_width: Length,
 }
 
 impl Default for HollowCubeOptions {
     fn default() -> Self {
         Self {
-            side: 1.0,
-            layer_height: 0.05,
-            line_radius: 0.006,
+            side: Length::new::<millimeter>(1.0),
+            layer_height: Length::new::<millimeter>(0.05),
+            line_width: Length::new::<millimeter>(0.012),
         }
     }
 }
 
 pub fn generate_hollow_cube_with(o: &HollowCubeOptions) -> FDMPath {
-    let side = o.side;
+    let side = o.side.get::<millimeter>();
     let half: f32 = 0.5 * side;
     let min_xy = -half;
     let max_xy = half;
 
-    let layer_height: f32 = o.layer_height;
+    let layer_height: f32 = o.layer_height.get::<millimeter>();
     let total_height: f32 = side;
     let num_layers: usize = (total_height / layer_height).round().max(2.0) as usize;
 
-    // Rendered tube radius for toolpath lines
-    let line_radius: f32 = o.line_radius;
-    // Infill spacing (slightly overlapping vs. visual thickness)
-    let spacing: f32 = 2.5 * line_radius;
-    let edge_margin: f32 = 1.5 * line_radius; // keep a tiny margin from the outer boundary
+    // Bead width and preview radius
+    let line_width_mm: f32 = o.line_width.get::<millimeter>();
+    let preview_radius: f32 = 0.5 * line_width_mm;
+    // Infill spacing (slightly overlapping vs. thickness)
+    let spacing: f32 = 2.5 * line_width_mm;
+    let edge_margin: f32 = 1.5 * line_width_mm; // keep a tiny margin from the outer boundary
 
-    let mut layers = Vec::with_capacity(num_layers);
+    let mut layers: Vec<FDMLayer> = Vec::with_capacity(num_layers);
 
     // Bottom layer: solid infill with lines along Y (sweeping X)
     let z0 = 0.0f32;
-    let mut bottom = FDMLayer { z: z0, polylines: Vec::new() };
+    let mut bottom_polys: Vec<Polyline> = Vec::new();
     let mut x = min_xy + edge_margin;
     while x <= max_xy - edge_margin + 1e-6 {
-        bottom.polylines.push(Polyline {
+        bottom_polys.push(Polyline {
             points: vec![Vec3::new(x, min_xy + edge_margin, z0), Vec3::new(x, max_xy - edge_margin, z0)],
-            radius: line_radius,
+            radius: preview_radius,
         });
         x += spacing;
     }
-    layers.push(bottom);
+    layers.push(FDMLayer { operations: polylines_to_ops(&bottom_polys, line_width_mm, layer_height) });
 
     // Inner layers: square perimeters (one loop per layer)
     for li in 1..(num_layers.saturating_sub(1)) {
         let z = li as f32 * layer_height;
-        let mut layer = FDMLayer { z, polylines: Vec::new() };
-
         let v0 = Vec3::new(min_xy, min_xy, z);
         let v1 = Vec3::new(max_xy, min_xy, z);
         let v2 = Vec3::new(max_xy, max_xy, z);
         let v3 = Vec3::new(min_xy, max_xy, z);
-        // Explicitly close the loop by repeating the first vertex
-        layer.polylines.push(Polyline { points: vec![v0, v1, v2, v3, v0], radius: line_radius });
-        layers.push(layer);
+        let polys = vec![Polyline { points: vec![v0, v1, v2, v3, v0], radius: preview_radius }];
+        layers.push(FDMLayer { operations: polylines_to_ops(&polys, line_width_mm, layer_height) });
     }
 
     // Top layer: solid infill with lines along X (sweeping Y)
     let z_top = (num_layers.saturating_sub(1)) as f32 * layer_height;
-    let mut top = FDMLayer { z: z_top, polylines: Vec::new() };
+    let mut top_polys: Vec<Polyline> = Vec::new();
     let mut y = min_xy + edge_margin;
     while y <= max_xy - edge_margin + 1e-6 {
-        top.polylines.push(Polyline {
+        top_polys.push(Polyline {
             points: vec![Vec3::new(min_xy + edge_margin, y, z_top), Vec3::new(max_xy - edge_margin, y, z_top)],
-            radius: line_radius,
+            radius: preview_radius,
         });
         y += spacing;
     }
-    layers.push(top);
+    layers.push(FDMLayer { operations: polylines_to_ops(&top_polys, line_width_mm, layer_height) });
 
     FDMPath { layers }
 }
 
 pub fn generate_hollow_cube(side: f32, layer_height: f32, line_radius: f32) -> FDMPath {
-    generate_hollow_cube_with(&HollowCubeOptions { side, layer_height, line_radius })
+    generate_hollow_cube_with(&HollowCubeOptions {
+        side: Length::new::<millimeter>(side),
+        layer_height: Length::new::<millimeter>(layer_height),
+        line_width: Length::new::<millimeter>(line_radius * 2.0),
+    })
 }
 
 #[derive(Clone, Debug)]
 pub struct GyroidOptions {
-    pub side: f32,
-    pub layer_height: f32,
-    pub line_radius: f32,
+    pub side: Length,
+    pub layer_height: Length,
+    pub line_width: Length,
     pub density: f32,
     pub iso_level: f32,
     pub grid_resolution: usize,
@@ -110,19 +144,19 @@ pub struct GyroidOptions {
     pub perimeter_pos_y: bool,  // y = max
     // Top/Bottom face infill parameters
     /// Spacing between parallel line segments on top/bottom faces.
-    /// Units are scene units (same as `side`).
-    pub face_fill_spacing: f32,
+    /// Distance in mm for top/bottom infill spacing.
+    pub face_fill_spacing: Length,
     /// How far the top/bottom infill lines extend beyond the cube boundary
     /// to overlap/intersect with exterior side edges.
-    pub face_overlap: f32,
+    pub face_overlap: Length,
 }
 
 impl Default for GyroidOptions {
     fn default() -> Self {
         Self {
-            side: 1.0,
-            layer_height: 0.05,
-            line_radius: 0.006,
+            side: Length::new::<millimeter>(1.0),
+            layer_height: Length::new::<millimeter>(0.05),
+            line_width: Length::new::<millimeter>(0.012),
             density: 2.0,
             iso_level: 0.0,
             grid_resolution: 64,
@@ -132,22 +166,22 @@ impl Default for GyroidOptions {
             perimeter_pos_x: false,
             perimeter_neg_y: false,
             perimeter_pos_y: false,
-            // Defaults derived from the default line_radius (0.006):
-            // spacing ≈ 2.5 * line_radius, overlap ≈ 0.5 * line_radius
-            face_fill_spacing: 0.015,
-            face_overlap: 0.003,
+            // Defaults derived from the default line_width (0.012):
+            // spacing ≈ 2.5 * width, overlap ≈ 0.5 * width
+            face_fill_spacing: Length::new::<millimeter>(0.012 * 2.5),
+            face_overlap: Length::new::<millimeter>(0.012 * 0.5),
         }
     }
 }
 
 pub fn generate_gyroid_cube_with(o: &GyroidOptions) -> FDMPath {
-    let side = o.side;
+    let side = o.side.get::<millimeter>();
     let half = 0.5 * side;
     let min_xy = -half;
     let max_xy = half;
 
     let total_height = side;
-    let num_layers = (total_height / o.layer_height)
+    let num_layers = (total_height / o.layer_height.get::<millimeter>())
         .round()
         .max(1.0) as usize;
 
@@ -164,8 +198,11 @@ pub fn generate_gyroid_cube_with(o: &GyroidOptions) -> FDMPath {
 
     let mut layers = Vec::with_capacity(num_layers);
 
+    let line_width_mm = o.line_width.get::<millimeter>();
+    let layer_height_mm = o.layer_height.get::<millimeter>();
+
     for li in 0..num_layers {
-        let z = li as f32 * o.layer_height;
+        let z = li as f32 * o.layer_height.get::<millimeter>();
         let is_bottom_layer = li == 0;
         let is_top_layer = li + 1 == num_layers;
 
@@ -215,7 +252,7 @@ pub fn generate_gyroid_cube_with(o: &GyroidOptions) -> FDMPath {
                 }
                 // Accept both open and closed polylines; drop trivial ones
                 if points.len() >= 2 {
-                    infill_polys.push(Polyline { points, radius: o.line_radius });
+                    infill_polys.push(Polyline { points, radius: 0.5 * line_width_mm });
                 }
             }
         }
@@ -248,7 +285,7 @@ pub fn generate_gyroid_cube_with(o: &GyroidOptions) -> FDMPath {
                 let mut pts = Vec::with_capacity(5);
                 pts.push(start_vs[0]);
                 for e in 0..4 { pts.push(end_vs[e]); }
-                side_perimeter_polys.push(Polyline { points: pts, radius: o.line_radius });
+                side_perimeter_polys.push(Polyline { points: pts, radius: 0.5 * line_width_mm });
             } else {
                 // Find groups of consecutive enabled edges in circular array
                 for i in 0..4 {
@@ -264,7 +301,7 @@ pub fn generate_gyroid_cube_with(o: &GyroidOptions) -> FDMPath {
                             pts.push(end_vs[e]);
                         }
                         if pts.len() >= 2 {
-                            side_perimeter_polys.push(Polyline { points: pts, radius: o.line_radius });
+                            side_perimeter_polys.push(Polyline { points: pts, radius: 0.5 * line_width_mm });
                         }
                     }
                 }
@@ -273,9 +310,9 @@ pub fn generate_gyroid_cube_with(o: &GyroidOptions) -> FDMPath {
 
         // Top/Bottom face fill as parallel lines with overlap
         // is_bottom_layer / is_top_layer already computed above
-        let mut spacing = o.face_fill_spacing.max(0.0);
+        let mut spacing = o.face_fill_spacing.get::<millimeter>().max(0.0);
         if spacing <= 1e-6 { spacing = 1e-3; }
-        let mut overlap = o.face_overlap.max(0.0);
+        let mut overlap = o.face_overlap.get::<millimeter>().max(0.0);
         // Avoid absurdly large overhangs
         let max_ol = 0.25 * side;
         if overlap > max_ol { overlap = max_ol; }
@@ -291,7 +328,7 @@ pub fn generate_gyroid_cube_with(o: &GyroidOptions) -> FDMPath {
                         Vec3::new(x, v_min_y - overlap, z),
                         Vec3::new(x, v_max_y + overlap, z),
                     ],
-                    radius: o.line_radius,
+                    radius: 0.5 * line_width_mm,
                 });
             } else {
                 let mut x = v_min_x;
@@ -301,7 +338,7 @@ pub fn generate_gyroid_cube_with(o: &GyroidOptions) -> FDMPath {
                             Vec3::new(x, v_min_y - overlap, z),
                             Vec3::new(x, v_max_y + overlap, z),
                         ],
-                        radius: o.line_radius,
+                        radius: 0.5 * line_width_mm,
                     });
                     x += spacing;
                 }
@@ -318,7 +355,7 @@ pub fn generate_gyroid_cube_with(o: &GyroidOptions) -> FDMPath {
                         Vec3::new(v_min_x - overlap, y, z),
                         Vec3::new(v_max_x + overlap, y, z),
                     ],
-                    radius: o.line_radius,
+                    radius: 0.5 * line_width_mm,
                 });
             } else {
                 let mut y = v_min_y;
@@ -328,7 +365,7 @@ pub fn generate_gyroid_cube_with(o: &GyroidOptions) -> FDMPath {
                             Vec3::new(v_min_x - overlap, y, z),
                             Vec3::new(v_max_x + overlap, y, z),
                         ],
-                        radius: o.line_radius,
+                        radius: 0.5 * line_width_mm,
                     });
                     y += spacing;
                 }
@@ -349,7 +386,7 @@ pub fn generate_gyroid_cube_with(o: &GyroidOptions) -> FDMPath {
             polylines.extend(face_fill_polys);
         }
 
-        layers.push(FDMLayer { z, polylines });
+        layers.push(FDMLayer { operations: polylines_to_ops(&polylines, line_width_mm, layer_height_mm) });
     }
 
     FDMPath { layers }
@@ -363,9 +400,9 @@ pub fn generate_gyroid_cube(
     iso_level: f32,
 ) -> FDMPath {
     let opts = GyroidOptions {
-        side,
-        layer_height,
-        line_radius,
+        side: Length::new::<millimeter>(side),
+        layer_height: Length::new::<millimeter>(layer_height),
+        line_width: Length::new::<millimeter>(line_radius * 2.0),
         density,
         iso_level,
         ..Default::default()
@@ -377,11 +414,11 @@ pub fn generate_gyroid_cube(
 
 #[derive(Clone, Debug)]
 pub struct RandomLinesOptions {
-    pub side_x: f32,
-    pub side_y: f32,
-    pub side_z: f32,
-    pub layer_height: f32,
-    pub line_radius: f32,
+    pub side_x: Length,
+    pub side_y: Length,
+    pub side_z: Length,
+    pub layer_height: Length,
+    pub line_width: Length,
     /// Poisson rate (expected lines per 1.0 unit) along the injection axis.
     pub density: f32,
     /// Deterministic seed for RNG.
@@ -403,19 +440,19 @@ pub struct RandomLinesOptions {
     pub alternate_omit_side_walls: bool,
 
     // Top/Bottom face infill parameters (parallel line fill)
-    pub face_fill_spacing: f32,
-    pub face_overlap: f32,
+    pub face_fill_spacing: Length,
+    pub face_overlap: Length,
 }
 
 impl Default for RandomLinesOptions {
     fn default() -> Self {
         Self {
-            side_x: 1.0,
-            side_y: 1.0,
-            side_z: 1.0,
-            layer_height: 0.05,
-            line_radius: 0.006,
-            density: 40.0, // lines per scene unit
+            side_x: Length::new::<millimeter>(1.0),
+            side_y: Length::new::<millimeter>(1.0),
+            side_z: Length::new::<millimeter>(1.0),
+            layer_height: Length::new::<millimeter>(0.05),
+            line_width: Length::new::<millimeter>(0.012),
+            density: 40.0, // lines per mm (approx.)
             seed: 1,
             perimeter_bottom: false,
             perimeter_top: false,
@@ -424,9 +461,9 @@ impl Default for RandomLinesOptions {
             perimeter_neg_y: false,
             perimeter_pos_y: false,
             alternate_omit_side_walls: false,
-            // defaults related to line_radius above
-            face_fill_spacing: 0.015,
-            face_overlap: 0.003,
+            // defaults related to line_width above
+            face_fill_spacing: Length::new::<millimeter>(0.012 * 2.5),
+            face_overlap: Length::new::<millimeter>(0.012 * 0.5),
         }
     }
 }
@@ -454,20 +491,29 @@ impl SplitMix64 {
 /// Layer 0: lines span X at random Y positions; Layer 1: span Y at random X; and so on.
 /// Perimeter/face-fill/ordering logic mirrors the gyroid generator.
 pub fn generate_random_lines_cube_with(o: &RandomLinesOptions) -> FDMPath {
-    let half_x = 0.5 * o.side_x;
-    let half_y = 0.5 * o.side_y;
+    let side_x = o.side_x.get::<millimeter>();
+    let side_y = o.side_y.get::<millimeter>();
+    let side_z = o.side_z.get::<millimeter>();
+    let layer_h = o.layer_height.get::<millimeter>();
+    let line_width_mm = o.line_width.get::<millimeter>();
+    let preview_r = 0.5 * line_width_mm;
+    let face_spacing = o.face_fill_spacing.get::<millimeter>();
+    let face_overlap = o.face_overlap.get::<millimeter>();
+
+    let half_x = 0.5 * side_x;
+    let half_y = 0.5 * side_y;
     let min_x = -half_x;
     let max_x = half_x;
     let min_y = -half_y;
     let max_y = half_y;
 
-    let total_height = o.side_z.max(0.0);
-    let num_layers = (total_height / o.layer_height).round().max(1.0) as usize;
+    let total_height = side_z.max(0.0);
+    let num_layers = (total_height / layer_h).round().max(1.0) as usize;
 
     let mut layers = Vec::with_capacity(num_layers);
 
     for li in 0..num_layers {
-        let z = li as f32 * o.layer_height;
+        let z = li as f32 * layer_h;
         let is_bottom_layer = li == 0;
         let is_top_layer = li + 1 == num_layers;
 
@@ -486,8 +532,8 @@ pub fn generate_random_lines_cube_with(o: &RandomLinesOptions) -> FDMPath {
             o.perimeter_neg_x,
         ];
         // Side-overlap distance for extending infill into the perimeter region when omitted
-        let mut side_overlap = o.face_overlap.max(0.0);
-        let side_max_ol = 0.25 * o.side_x.max(o.side_y);
+        let mut side_overlap = face_overlap.max(0.0);
+        let side_max_ol = 0.25 * side_x.max(side_y);
         if side_overlap > side_max_ol { side_overlap = side_max_ol; }
 
         // When enabled, omit opposing walls for the current orientation
@@ -534,7 +580,7 @@ pub fn generate_random_lines_cube_with(o: &RandomLinesOptions) -> FDMPath {
                         let x1 = if extend_x { max_x + side_overlap } else { max_x };
                         infill_polys.push(Polyline {
                             points: vec![Vec3::new(x0, y, z), Vec3::new(x1, y, z)],
-                            radius: o.line_radius,
+                            radius: preview_r,
                         });
                         y += exp_gap(&mut rng, lambda);
                     }
@@ -547,7 +593,7 @@ pub fn generate_random_lines_cube_with(o: &RandomLinesOptions) -> FDMPath {
                         let y1 = if extend_y { max_y + side_overlap } else { max_y };
                         infill_polys.push(Polyline {
                             points: vec![Vec3::new(x, y0, z), Vec3::new(x, y1, z)],
-                            radius: o.line_radius,
+                            radius: preview_r,
                         });
                         x += exp_gap(&mut rng, lambda);
                     }
@@ -568,7 +614,7 @@ pub fn generate_random_lines_cube_with(o: &RandomLinesOptions) -> FDMPath {
                 let mut pts = Vec::with_capacity(5);
                 pts.push(start_vs[0]);
                 for e in 0..4 { pts.push(end_vs[e]); }
-                side_perimeter_polys.push(Polyline { points: pts, radius: o.line_radius });
+                side_perimeter_polys.push(Polyline { points: pts, radius: preview_r });
             } else {
                 for i in 0..4 {
                     let prev = (i + 3) % 4;
@@ -581,7 +627,7 @@ pub fn generate_random_lines_cube_with(o: &RandomLinesOptions) -> FDMPath {
                             let e = (i + m) % 4;
                             pts.push(end_vs[e]);
                         }
-                        if pts.len() >= 2 { side_perimeter_polys.push(Polyline { points: pts, radius: o.line_radius }); }
+                        if pts.len() >= 2 { side_perimeter_polys.push(Polyline { points: pts, radius: preview_r }); }
                     }
                 }
             }
@@ -618,10 +664,10 @@ pub fn generate_random_lines_cube_with(o: &RandomLinesOptions) -> FDMPath {
         }
 
         // Top/Bottom face fill (parallel lines) — same as gyroid, adapted to rect extents
-        let mut spacing = o.face_fill_spacing.max(0.0);
+        let mut spacing = face_spacing.max(0.0);
         if spacing <= 1e-6 { spacing = 1e-3; }
-        let mut overlap = o.face_overlap.max(0.0);
-        let max_ol = 0.25 * o.side_x.max(o.side_y);
+        let mut overlap = face_overlap.max(0.0);
+        let max_ol = 0.25 * side_x.max(side_y);
         if overlap > max_ol { overlap = max_ol; }
 
         if is_bottom_layer && o.perimeter_bottom {
@@ -631,14 +677,14 @@ pub fn generate_random_lines_cube_with(o: &RandomLinesOptions) -> FDMPath {
                 let x = 0.5 * (min_x + max_x);
                 face_fill_polys.push(Polyline {
                     points: vec![Vec3::new(x, min_y - overlap, z), Vec3::new(x, max_y + overlap, z)],
-                    radius: o.line_radius,
+                    radius: preview_r,
                 });
             } else {
                 let mut x = min_x;
                 while x <= max_x + 1e-6 {
                     face_fill_polys.push(Polyline {
                         points: vec![Vec3::new(x, min_y - overlap, z), Vec3::new(x, max_y + overlap, z)],
-                        radius: o.line_radius,
+                        radius: preview_r,
                     });
                     x += spacing;
                 }
@@ -651,14 +697,14 @@ pub fn generate_random_lines_cube_with(o: &RandomLinesOptions) -> FDMPath {
                 let y = 0.5 * (min_y + max_y);
                 face_fill_polys.push(Polyline {
                     points: vec![Vec3::new(min_x - overlap, y, z), Vec3::new(max_x + overlap, y, z)],
-                    radius: o.line_radius,
+                    radius: preview_r,
                 });
             } else {
                 let mut y = min_y;
                 while y <= max_y + 1e-6 {
                     face_fill_polys.push(Polyline {
                         points: vec![Vec3::new(min_x - overlap, y, z), Vec3::new(max_x + overlap, y, z)],
-                        radius: o.line_radius,
+                        radius: preview_r,
                     });
                     y += spacing;
                 }
@@ -678,7 +724,7 @@ pub fn generate_random_lines_cube_with(o: &RandomLinesOptions) -> FDMPath {
             polylines.extend(face_fill_polys);
         }
 
-        layers.push(FDMLayer { z, polylines });
+        layers.push(FDMLayer { operations: polylines_to_ops(&polylines, line_width_mm, layer_h) });
     }
 
     FDMPath { layers }
@@ -694,11 +740,11 @@ pub fn generate_random_lines_cube(
     seed: u64,
 ) -> FDMPath {
     let opts = RandomLinesOptions {
-        side_x,
-        side_y,
-        side_z,
-        layer_height,
-        line_radius,
+        side_x: Length::new::<millimeter>(side_x),
+        side_y: Length::new::<millimeter>(side_y),
+        side_z: Length::new::<millimeter>(side_z),
+        layer_height: Length::new::<millimeter>(layer_height),
+        line_width: Length::new::<millimeter>(line_radius * 2.0),
         density,
         seed,
         ..Default::default()
@@ -710,22 +756,22 @@ pub fn generate_random_lines_cube(
 
 #[derive(Clone, Debug)]
 pub struct WavyPoissonOptions {
-    pub side_x: f32,
-    pub side_y: f32,
-    pub side_z: f32,
-    pub layer_height: f32,
-    pub line_radius: f32,
-    /// Poisson rate (expected lines per 1.0 unit) along the injection axis.
+    pub side_x: Length,
+    pub side_y: Length,
+    pub side_z: Length,
+    pub layer_height: Length,
+    pub line_width: Length,
+    /// Poisson rate (expected lines per mm) along the injection axis.
     pub density: f32,
     /// Deterministic seed for RNG.
     pub seed: u64,
 
-    /// Sinusoid amplitude (scene units) orthogonal to each edge.
-    pub amplitude: f32,
-    /// Horizontal spatial frequencies (cycles per scene unit) for X- and Y-spanning edges.
+    /// Sinusoid amplitude (mm) orthogonal to each edge.
+    pub amplitude: Length,
+    /// Horizontal spatial frequencies (cycles per mm) for X- and Y-spanning edges.
     pub freq_x_cyc_per_unit: f32,
     pub freq_y_cyc_per_unit: f32,
-    /// Vertical phase advance: cycles per scene unit of Z.
+    /// Vertical phase advance: cycles per mm of Z (turns/mm).
     pub vert_phase_cyc_per_unit: f32,
     /// Sampling density: samples per full sine cycle when discretizing curves.
     pub samples_per_cycle: f32,
@@ -733,29 +779,29 @@ pub struct WavyPoissonOptions {
     // Top/Bottom face toggles and fill parameters
     pub perimeter_bottom: bool,
     pub perimeter_top: bool,
-    pub face_fill_spacing: f32,
-    pub face_overlap: f32,
+    pub face_fill_spacing: Length,
+    pub face_overlap: Length,
 }
 
 impl Default for WavyPoissonOptions {
     fn default() -> Self {
         Self {
-            side_x: 1.0,
-            side_y: 1.0,
-            side_z: 1.0,
-            layer_height: 0.05,
-            line_radius: 0.006,
+            side_x: Length::new::<millimeter>(1.0),
+            side_y: Length::new::<millimeter>(1.0),
+            side_z: Length::new::<millimeter>(1.0),
+            layer_height: Length::new::<millimeter>(0.05),
+            line_width: Length::new::<millimeter>(0.012),
             density: 40.0,
             seed: 1,
-            amplitude: 0.003,
+            amplitude: Length::new::<millimeter>(0.003),
             freq_x_cyc_per_unit: 2.0, // cycles per unit along X edges
             freq_y_cyc_per_unit: 2.0, // cycles per unit along Y edges
             vert_phase_cyc_per_unit: 0.25, // quarter turn per unit Z by default
             samples_per_cycle: 24.0,
             perimeter_bottom: false,
             perimeter_top: false,
-            face_fill_spacing: 0.015,
-            face_overlap: 0.003,
+            face_fill_spacing: Length::new::<millimeter>(0.012 * 2.5),
+            face_overlap: Length::new::<millimeter>(0.012 * 0.5),
         }
     }
 }
@@ -764,15 +810,25 @@ impl Default for WavyPoissonOptions {
 /// alternate which pair is present each layer, while infill lines are placed
 /// via a 1D Poisson process and clipped to the previous layer's edge positions.
 pub fn generate_wavy_poisson_cube_with(o: &WavyPoissonOptions) -> FDMPath {
-    let half_x = 0.5 * o.side_x;
-    let half_y = 0.5 * o.side_y;
+    let side_x = o.side_x.get::<millimeter>();
+    let side_y = o.side_y.get::<millimeter>();
+    let side_z = o.side_z.get::<millimeter>();
+    let layer_h = o.layer_height.get::<millimeter>();
+    let line_width_mm = o.line_width.get::<millimeter>();
+    let line_r = 0.5 * line_width_mm;
+    let amplitude = o.amplitude.get::<millimeter>();
+    let face_spacing = o.face_fill_spacing.get::<millimeter>();
+    let face_overlap = o.face_overlap.get::<millimeter>();
+
+    let half_x = 0.5 * side_x;
+    let half_y = 0.5 * side_y;
     let min_x = -half_x;
     let max_x = half_x;
     let min_y = -half_y;
     let max_y = half_y;
 
-    let total_height = o.side_z.max(0.0);
-    let num_layers = (total_height / o.layer_height).round().max(1.0) as usize;
+    let total_height = side_z.max(0.0);
+    let num_layers = (total_height / layer_h).round().max(1.0) as usize;
 
     // Helper closures for edge equations at a given Z phase.
     // Edge phase offsets (turns) so the crest rotates around the perimeter as Z increases:
@@ -790,21 +846,21 @@ pub fn generate_wavy_poisson_cube_with(o: &WavyPoissonOptions) -> FDMPath {
     let mut layers = Vec::with_capacity(num_layers);
 
     for li in 0..num_layers {
-        let z = li as f32 * o.layer_height;
+        let z = li as f32 * layer_h;
         let is_bottom_layer = li == 0;
         let is_top_layer = li + 1 == num_layers;
 
         // Phase accumulated with Z in turns, then converted to radians where needed
         let phase_turns_z = o.vert_phase_cyc_per_unit * z;
         // Amplitude shorthand used by side borders and face-fill stripes
-        let amp = o.amplitude;
+        let amp = amplitude;
 
         // Orientation this layer
         let is_x_line_layer = (li % 2) == 0; // even: X-spanning infill; odd: Y-spanning
 
         // Side-overlap distance for extending into omitted region when applicable
-        let mut side_overlap = o.face_overlap.max(0.0);
-        let side_max_ol = 0.25 * o.side_x.max(o.side_y);
+        let mut side_overlap = face_overlap.max(0.0);
+        let side_max_ol = 0.25 * side_x.max(side_y);
         if side_overlap > side_max_ol { side_overlap = side_max_ol; }
 
         // We always alternate side-wall omission.
@@ -833,12 +889,12 @@ pub fn generate_wavy_poisson_cube_with(o: &WavyPoissonOptions) -> FDMPath {
                 };
 
                 // Previous layer Z and phases for edge functions used to clip
-                let z_prev = if li > 0 { (li as f32 - 1.0) * o.layer_height } else { z };
+                let z_prev = if li > 0 { (li as f32 - 1.0) * layer_h } else { z };
                 let phase_turns_prev = o.vert_phase_cyc_per_unit * z_prev;
 
                 if is_x_line_layer {
                     // X-spanning lines, random Y positions with keepout from wavy bottom/top
-                    let mut keepout = o.amplitude.abs();
+                    let mut keepout = amplitude.abs();
                     let half_extent = 0.5 * (max_y - min_y).max(0.0);
                     if keepout > half_extent { keepout = half_extent; }
                     let inj_min = (min_y + keepout).min(max_y);
@@ -848,8 +904,8 @@ pub fn generate_wavy_poisson_cube_with(o: &WavyPoissonOptions) -> FDMPath {
                         while y <= inj_max + 1e-6 {
                             // Compute bounds from previous layer's left/right edges at this y
                             let arg = two_pi * (o.freq_y_cyc_per_unit * y + phase_turns_prev);
-                            let x_left = min_x + o.amplitude * (arg + two_pi * phase_offsets_turns[3]).sin(); // left edge (index 3)
-                            let x_right = max_x + o.amplitude * (arg + two_pi * phase_offsets_turns[1]).sin(); // right edge (index 1)
+                            let x_left = min_x + amplitude * (arg + two_pi * phase_offsets_turns[3]).sin(); // left edge (index 3)
+                            let x_right = max_x + amplitude * (arg + two_pi * phase_offsets_turns[1]).sin(); // right edge (index 1)
                             let mut x0 = x_left - side_overlap;
                             let mut x1 = x_right + side_overlap;
                             if li == 0 {
@@ -857,13 +913,13 @@ pub fn generate_wavy_poisson_cube_with(o: &WavyPoissonOptions) -> FDMPath {
                                 x0 = if extend_x { min_x - side_overlap } else { min_x };
                                 x1 = if extend_x { max_x + side_overlap } else { max_x };
                             }
-                            infill_polys.push(Polyline { points: vec![Vec3::new(x0, y, z), Vec3::new(x1, y, z)], radius: o.line_radius });
+                            infill_polys.push(Polyline { points: vec![Vec3::new(x0, y, z), Vec3::new(x1, y, z)], radius: line_r });
                             y += exp_gap(&mut rng, lambda);
                         }
                     }
                 } else {
                     // Y-spanning lines, random X positions with keepout from wavy left/right
-                    let mut keepout = o.amplitude.abs();
+                    let mut keepout = amplitude.abs();
                     let half_extent = 0.5 * (max_x - min_x).max(0.0);
                     if keepout > half_extent { keepout = half_extent; }
                     let inj_min = (min_x + keepout).min(max_x);
@@ -873,15 +929,15 @@ pub fn generate_wavy_poisson_cube_with(o: &WavyPoissonOptions) -> FDMPath {
                         while x <= inj_max + 1e-6 {
                             // Bounds from previous layer's bottom/top edges at this x
                             let arg = two_pi * (o.freq_x_cyc_per_unit * x + phase_turns_prev);
-                            let y_bottom = min_y + o.amplitude * (arg + two_pi * phase_offsets_turns[0]).sin(); // bottom (index 0)
-                            let y_top = max_y + o.amplitude * (arg + two_pi * phase_offsets_turns[2]).sin(); // top (index 2)
+                            let y_bottom = min_y + amplitude * (arg + two_pi * phase_offsets_turns[0]).sin(); // bottom (index 0)
+                            let y_top = max_y + amplitude * (arg + two_pi * phase_offsets_turns[2]).sin(); // top (index 2)
                             let mut y0 = y_bottom - side_overlap;
                             let mut y1 = y_top + side_overlap;
                             if li == 0 {
                                 y0 = if extend_y { min_y - side_overlap } else { min_y };
                                 y1 = if extend_y { max_y + side_overlap } else { max_y };
                             }
-                            infill_polys.push(Polyline { points: vec![Vec3::new(x, y0, z), Vec3::new(x, y1, z)], radius: o.line_radius });
+                            infill_polys.push(Polyline { points: vec![Vec3::new(x, y0, z), Vec3::new(x, y1, z)], radius: line_r });
                             x += exp_gap(&mut rng, lambda);
                         }
                     }
@@ -911,7 +967,7 @@ pub fn generate_wavy_poisson_cube_with(o: &WavyPoissonOptions) -> FDMPath {
                     let y = min_y + amp * arg.sin();
                     pts.push(Vec3::new(x, y, z));
                 }
-                side_perimeter_polys.push(Polyline { points: pts, radius: o.line_radius });
+                side_perimeter_polys.push(Polyline { points: pts, radius: line_r });
 
                 // Top edge
                 let mut pts2 = Vec::with_capacity(n);
@@ -922,7 +978,7 @@ pub fn generate_wavy_poisson_cube_with(o: &WavyPoissonOptions) -> FDMPath {
                     let y = max_y + amp * arg.sin();
                     pts2.push(Vec3::new(x, y, z));
                 }
-                side_perimeter_polys.push(Polyline { points: pts2, radius: o.line_radius });
+                side_perimeter_polys.push(Polyline { points: pts2, radius: line_r });
             } else {
                 // Include left and right; omit bottom/top
                 let cycles_y = o.freq_y_cyc_per_unit * (max_y - min_y);
@@ -939,7 +995,7 @@ pub fn generate_wavy_poisson_cube_with(o: &WavyPoissonOptions) -> FDMPath {
                     let x = max_x + amp * arg.sin();
                     pts.push(Vec3::new(x, y, z));
                 }
-                side_perimeter_polys.push(Polyline { points: pts, radius: o.line_radius });
+                side_perimeter_polys.push(Polyline { points: pts, radius: line_r });
 
                 // Left edge
                 let mut pts2 = Vec::with_capacity(n);
@@ -950,15 +1006,15 @@ pub fn generate_wavy_poisson_cube_with(o: &WavyPoissonOptions) -> FDMPath {
                     let x = min_x + amp * arg.sin();
                     pts2.push(Vec3::new(x, y, z));
                 }
-                side_perimeter_polys.push(Polyline { points: pts2, radius: o.line_radius });
+                side_perimeter_polys.push(Polyline { points: pts2, radius: line_r });
             }
         }
 
         // ---------- Solid top/bottom layers: sinusoidal stripes ----------
-        let mut spacing = o.face_fill_spacing.max(0.0);
+        let mut spacing = face_spacing.max(0.0);
         if spacing <= 1e-6 { spacing = 1e-3; }
-        let mut overlap = o.face_overlap.max(0.0);
-        let max_ol = 0.25 * o.side_x.max(o.side_y);
+        let mut overlap = face_overlap.max(0.0);
+        let max_ol = 0.25 * side_x.max(side_y);
         if overlap > max_ol { overlap = max_ol; }
 
         if is_bottom_layer && o.perimeter_bottom {
@@ -977,7 +1033,7 @@ pub fn generate_wavy_poisson_cube_with(o: &WavyPoissonOptions) -> FDMPath {
                     let xw = x + amp * arg.sin();
                     pts.push(Vec3::new(xw, y, z));
                 }
-                face_fill_polys.push(Polyline { points: pts, radius: o.line_radius });
+                face_fill_polys.push(Polyline { points: pts, radius: line_r });
                 x += spacing;
             }
         }
@@ -997,7 +1053,7 @@ pub fn generate_wavy_poisson_cube_with(o: &WavyPoissonOptions) -> FDMPath {
                     let yw = y + amp * arg.sin();
                     pts.push(Vec3::new(x, yw, z));
                 }
-                face_fill_polys.push(Polyline { points: pts, radius: o.line_radius });
+                face_fill_polys.push(Polyline { points: pts, radius: line_r });
                 y += spacing;
             }
         }
@@ -1014,7 +1070,7 @@ pub fn generate_wavy_poisson_cube_with(o: &WavyPoissonOptions) -> FDMPath {
             polylines.extend(face_fill_polys);
         }
 
-        layers.push(FDMLayer { z, polylines });
+        layers.push(FDMLayer { operations: polylines_to_ops(&polylines, line_width_mm, layer_h) });
     }
 
     FDMPath { layers }
