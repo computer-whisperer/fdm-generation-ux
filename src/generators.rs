@@ -46,6 +46,10 @@ pub struct HollowCubeOptions {
     pub side: Length,
     pub layer_height: Length,
     pub line_width: Length,
+    // Sequencing controls
+    pub enable_retractions: bool,
+    pub retract_length: Length,
+    pub unretract_extra: Length,
 }
 
 impl Default for HollowCubeOptions {
@@ -54,6 +58,9 @@ impl Default for HollowCubeOptions {
             side: Length::new::<millimeter>(1.0),
             layer_height: Length::new::<millimeter>(0.05),
             line_width: Length::new::<millimeter>(0.012),
+            enable_retractions: false,
+            retract_length: Length::new::<millimeter>(0.8),
+            unretract_extra: Length::new::<millimeter>(0.0),
         }
     }
 }
@@ -114,7 +121,10 @@ pub fn generate_hollow_cube_with(o: &HollowCubeOptions) -> FDMPath {
     }
     layers.push(FDMLayer { operations: polylines_to_ops(&top_polys, line_width_mm, layer_height) });
 
-    FDMPath { layers }
+    let mut path = FDMPath { layers };
+    let _ = path.nearest_neighbor_order(true);
+    if o.enable_retractions { path.insert_simple_retractions(o.retract_length, o.unretract_extra); }
+    path
 }
 
 pub fn generate_hollow_cube(side: f32, layer_height: f32, line_radius: f32) -> FDMPath {
@@ -122,6 +132,7 @@ pub fn generate_hollow_cube(side: f32, layer_height: f32, line_radius: f32) -> F
         side: Length::new::<millimeter>(side),
         layer_height: Length::new::<millimeter>(layer_height),
         line_width: Length::new::<millimeter>(line_radius * 2.0),
+        ..Default::default()
     })
 }
 
@@ -149,6 +160,10 @@ pub struct GyroidOptions {
     /// How far the top/bottom infill lines extend beyond the cube boundary
     /// to overlap/intersect with exterior side edges.
     pub face_overlap: Length,
+    // Sequencing controls
+    pub enable_retractions: bool,
+    pub retract_length: Length,
+    pub unretract_extra: Length,
 }
 
 impl Default for GyroidOptions {
@@ -170,6 +185,9 @@ impl Default for GyroidOptions {
             // spacing ≈ 2.5 * width, overlap ≈ 0.5 * width
             face_fill_spacing: Length::new::<millimeter>(0.012 * 2.5),
             face_overlap: Length::new::<millimeter>(0.012 * 0.5),
+            enable_retractions: false,
+            retract_length: Length::new::<millimeter>(0.8),
+            unretract_extra: Length::new::<millimeter>(0.0),
         }
     }
 }
@@ -389,7 +407,10 @@ pub fn generate_gyroid_cube_with(o: &GyroidOptions) -> FDMPath {
         layers.push(FDMLayer { operations: polylines_to_ops(&polylines, line_width_mm, layer_height_mm) });
     }
 
-    FDMPath { layers }
+    let mut path = FDMPath { layers };
+    let _ = path.nearest_neighbor_order(true);
+    if o.enable_retractions { path.insert_simple_retractions(o.retract_length, o.unretract_extra); }
+    path
 }
 
 pub fn generate_gyroid_cube(
@@ -442,6 +463,10 @@ pub struct RandomLinesOptions {
     // Top/Bottom face infill parameters (parallel line fill)
     pub face_fill_spacing: Length,
     pub face_overlap: Length,
+    // Sequencing controls
+    pub enable_retractions: bool,
+    pub retract_length: Length,
+    pub unretract_extra: Length,
 }
 
 impl Default for RandomLinesOptions {
@@ -464,6 +489,9 @@ impl Default for RandomLinesOptions {
             // defaults related to line_width above
             face_fill_spacing: Length::new::<millimeter>(0.012 * 2.5),
             face_overlap: Length::new::<millimeter>(0.012 * 0.5),
+            enable_retractions: false,
+            retract_length: Length::new::<millimeter>(0.8),
+            unretract_extra: Length::new::<millimeter>(0.0),
         }
     }
 }
@@ -727,7 +755,10 @@ pub fn generate_random_lines_cube_with(o: &RandomLinesOptions) -> FDMPath {
         layers.push(FDMLayer { operations: polylines_to_ops(&polylines, line_width_mm, layer_h) });
     }
 
-    FDMPath { layers }
+    let mut path = FDMPath { layers };
+    let _ = path.nearest_neighbor_order(true);
+    if o.enable_retractions { path.insert_simple_retractions(o.retract_length, o.unretract_extra); }
+    path
 }
 
 pub fn generate_random_lines_cube(
@@ -781,6 +812,10 @@ pub struct WavyPoissonOptions {
     pub perimeter_top: bool,
     pub face_fill_spacing: Length,
     pub face_overlap: Length,
+    // Sequencing controls
+    pub enable_retractions: bool,
+    pub retract_length: Length,
+    pub unretract_extra: Length,
 }
 
 impl Default for WavyPoissonOptions {
@@ -802,6 +837,9 @@ impl Default for WavyPoissonOptions {
             perimeter_top: false,
             face_fill_spacing: Length::new::<millimeter>(0.012 * 2.5),
             face_overlap: Length::new::<millimeter>(0.012 * 0.5),
+            enable_retractions: false,
+            retract_length: Length::new::<millimeter>(0.8),
+            unretract_extra: Length::new::<millimeter>(0.0),
         }
     }
 }
@@ -1073,7 +1111,10 @@ pub fn generate_wavy_poisson_cube_with(o: &WavyPoissonOptions) -> FDMPath {
         layers.push(FDMLayer { operations: polylines_to_ops(&polylines, line_width_mm, layer_h) });
     }
 
-    FDMPath { layers }
+    let mut path = FDMPath { layers };
+    let _ = path.nearest_neighbor_order(true);
+    if o.enable_retractions { path.insert_simple_retractions(o.retract_length, o.unretract_extra); }
+    path
 }
 
 // Simple marching-squares implementation for a rectangular grid of samples.

@@ -172,7 +172,7 @@ impl Spline {
 // ----- FDM-style layered path data (UOM-based) -----
 
 /// 3D point with unit-typed coordinates.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Point3 {
     pub x: Length,
     pub y: Length,
@@ -186,7 +186,7 @@ impl Point3 {
     pub fn to_vec3_mm(&self) -> Vec3 { Vec3::new(self.x.get::<millimeter>(), self.y.get::<millimeter>(), self.z.get::<millimeter>()) }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum FDMOperation {
     /// Non-extruding move to a 3D point (absolute coordinates).
     Travel { to: Point3 },
@@ -200,18 +200,176 @@ pub enum FDMOperation {
     Unretract { length: Length },
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct FDMLayer {
     /// Sequence of printing operations assigned to this layer index.
     pub operations: Vec<FDMOperation>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct FDMPath {
     pub layers: Vec<FDMLayer>,
 }
 
 impl FDMPath {
+    /// Greedy nearest-neighbor reordering per layer for simple path groups.
+    ///
+    /// Operates only on layers that contain sequences of `Travel` followed by one or
+    /// more `ExtrudeLinear` operations ("groups"). Layers with other op kinds are left
+    /// unchanged. When `allow_reverse` is true, groups may be reversed to minimize
+    /// travel distance between groups. Returns true if any layer changed.
+    pub fn nearest_neighbor_order(&mut self, allow_reverse: bool) -> bool {
+        fn d2(a: &Point3, b: &Point3) -> f32 {
+            let dx = a.x.get::<millimeter>() - b.x.get::<millimeter>();
+            let dy = a.y.get::<millimeter>() - b.y.get::<millimeter>();
+            let dz = a.z.get::<millimeter>() - b.z.get::<millimeter>();
+            dx * dx + dy * dy + dz * dz
+        }
+
+        #[derive(Clone)]
+        struct Group { ops: Vec<FDMOperation>, start: Point3, end: Point3 }
+
+        let mut any = false;
+        'layer_loop: for layer in &mut self.layers {
+            // Skip incompatible layers
+            // We will take ownership of the operations to avoid borrow conflicts during grouping.
+            let ops = std::mem::take(&mut layer.operations);
+            if ops.iter().any(|op| !matches!(op, FDMOperation::Travel {..} | FDMOperation::ExtrudeLinear {..})) {
+                layer.operations = ops; // put back unchanged
+                continue 'layer_loop;
+            }
+
+            // Partition into groups: Travel + N*ExtrudeLinear. If an extrusion appears
+            // without a leading Travel, inject a synthetic Travel to its start.
+            let mut groups: Vec<Group> = Vec::new();
+            let mut cur_ops: Vec<FDMOperation> = Vec::new();
+            let mut cur_start: Option<Point3> = None;
+            let mut cur_end: Option<Point3> = None;
+
+            let mut flush_group = |groups: &mut Vec<Group>, cur_ops: &mut Vec<FDMOperation>, cur_start: &mut Option<Point3>, cur_end: &mut Option<Point3>| {
+                if !cur_ops.is_empty() {
+                    let s = cur_start.clone().unwrap_or_else(|| match &cur_ops[0] { FDMOperation::Travel { to } => to.clone(), _ => Point3::new_mm(0.0,0.0,0.0) });
+                    let e = cur_end.clone().unwrap_or_else(|| s.clone());
+                    groups.push(Group { ops: std::mem::take(cur_ops), start: s, end: e });
+                    *cur_start = None; *cur_end = None;
+                }
+            };
+
+            for op in ops.into_iter() {
+                match op {
+                    FDMOperation::Travel { to } => {
+                        flush_group(&mut groups, &mut cur_ops, &mut cur_start, &mut cur_end);
+                        cur_ops.push(FDMOperation::Travel { to: to.clone() });
+                        cur_start = Some(to);
+                        cur_end = None;
+                    }
+                    FDMOperation::ExtrudeLinear { from, to, volume } => {
+                        if cur_ops.is_empty() {
+                            // Inject a synthetic travel to the segment start
+                            cur_ops.push(FDMOperation::Travel { to: from.clone() });
+                            cur_start = Some(from.clone());
+                        }
+                        cur_end = Some(to.clone());
+                        cur_ops.push(FDMOperation::ExtrudeLinear { from, to, volume });
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            if !groups.is_empty() || !cur_ops.is_empty() {
+                flush_group(&mut groups, &mut cur_ops, &mut cur_start, &mut cur_end);
+            }
+            if groups.len() <= 1 { continue; }
+
+            // Greedy ordering: start from first group as is
+            let mut remaining = groups;
+            let mut ordered: Vec<Group> = Vec::with_capacity(remaining.len());
+            let first = remaining.remove(0);
+            let mut cur = first.end.clone();
+            ordered.push(first);
+            while !remaining.is_empty() {
+                let mut best_i = 0usize;
+                let mut best_rev = false;
+                let mut best_cost = f32::INFINITY;
+                for (i, g) in remaining.iter().enumerate() {
+                    let c0 = d2(&cur, &g.start);
+                    if c0 < best_cost { best_cost = c0; best_i = i; best_rev = false; }
+                    if allow_reverse {
+                        let c1 = d2(&cur, &g.end);
+                        if c1 < best_cost { best_cost = c1; best_i = i; best_rev = true; }
+                    }
+                }
+                let mut g = remaining.swap_remove(best_i);
+                if best_rev && allow_reverse {
+                    // Reverse group: travel to old end, reverse extrusions with swapped endpoints
+                    if !g.ops.is_empty() {
+                        // Expect first op to be Travel
+                        let mut travel_to = g.end.clone();
+                        let mut extrudes: Vec<FDMOperation> = g.ops.into_iter().skip(1).collect();
+                        extrudes.reverse();
+                        for op in &mut extrudes {
+                            if let FDMOperation::ExtrudeLinear { from, to, volume } = op.clone() {
+                                *op = FDMOperation::ExtrudeLinear { from: to, to: from, volume };
+                            }
+                        }
+                        let mut new_ops = Vec::with_capacity(1 + extrudes.len());
+                        new_ops.push(FDMOperation::Travel { to: travel_to });
+                        new_ops.extend(extrudes.into_iter());
+                        g.ops = new_ops;
+                        std::mem::swap(&mut g.start, &mut g.end);
+                    }
+                }
+                cur = g.end.clone();
+                ordered.push(g);
+            }
+
+            // Rebuild layer
+            let mut new_ops: Vec<FDMOperation> = Vec::new();
+            for g in ordered { new_ops.extend(g.ops); }
+            // We performed an ordering pass across multiple groups; treat as changed.
+            any = true;
+            layer.operations = new_ops;
+        }
+        any
+    }
+
+    /// Insert simple Retract/Unretract ops around Travel moves, reflecting prior implicit
+    /// behavior from `to_gcode`. Generators can call this to materialize retractions in the
+    /// operation stream. Pass the desired retract length and extra prime for unretract.
+    pub fn insert_simple_retractions(&mut self, retract: Length, unretract_extra: Length) {
+        for layer in &mut self.layers {
+            let mut out: Vec<FDMOperation> = Vec::with_capacity(layer.operations.len() * 2);
+            let mut had_extrusion = false;
+            let mut is_retracted = false;
+            let mut pending_unretract = false;
+            for op in layer.operations.drain(..) {
+                match op {
+                    FDMOperation::Travel { to } => {
+                        if had_extrusion && !is_retracted {
+                            out.push(FDMOperation::Retract { length: retract });
+                            is_retracted = true;
+                        }
+                        pending_unretract = true;
+                        out.push(FDMOperation::Travel { to });
+                    }
+                    FDMOperation::ExtrudeLinear { .. } => {
+                        if pending_unretract && is_retracted {
+                            out.push(FDMOperation::Unretract { length: Length::new::<millimeter>(
+                                retract.get::<millimeter>() + unretract_extra.get::<millimeter>()
+                            ) });
+                            is_retracted = false;
+                        }
+                        pending_unretract = false;
+                        had_extrusion = true;
+                        out.push(op);
+                    }
+                    FDMOperation::Retract { .. } => { is_retracted = true; pending_unretract = true; out.push(op); }
+                    FDMOperation::Unretract { .. } => { is_retracted = false; pending_unretract = false; out.push(op); }
+                    other => { out.push(other); }
+                }
+            }
+            layer.operations = out;
+        }
+    }
     /// Convert this path into a minimal, slicer-readable G-code string.
     ///
     /// Notes/assumptions:
@@ -361,12 +519,9 @@ impl FDMPath {
 
         // Track last XYZ (in mm) for absolute emissions
         let mut last_xyz_mm: Option<(f32, f32, f32)> = None;
-        // Retraction state
-        let mut is_retracted = false;
-        // Precompute speeds
-        let retract_f = (settings.retract_speed.get::<meter_per_second>() * 1000.0).max(1.0) * 60.0;
-        let unretract_f = (settings.unretract_speed.get::<meter_per_second>() * 1000.0).max(1.0) * 60.0;
-        let use_retracts = settings.enable_retractions;
+        // Retract/unretract feed: reuse print feed to avoid global retract settings
+        let retract_f = print_f;
+        let unretract_f = print_f;
         for (li, layer) in self.layers.iter().enumerate() {
             // Slicer-style layer change annotations
             out.push_str("\n;LAYER_CHANGE\n");
@@ -386,52 +541,16 @@ impl FDMPath {
                 else { out.push_str(&format!("M106 S{}\n", fan_s)); }
             }
 
-            let mut layer_had_extrusion = false;
             for op in &layer.operations {
                 match op {
                     FDMOperation::Travel { to } => {
                         let x = to.x.get::<millimeter>() + x_off;
                         let y = to.y.get::<millimeter>() + y_off;
                         let z = to.z.get::<millimeter>();
-                        // If we have extruded previously and retractions are enabled, retract before travel
-                        if use_retracts && layer_had_extrusion && !is_retracted {
-                            if settings.use_firmware_retract { out.push_str("G10 ; retract\n"); }
-                            else {
-                                let new_e = e_abs - settings.retract_length.get::<millimeter>().max(0.0);
-                                out.push_str(&format!("G1 F{:.0} E{:.5}\n", retract_f, new_e));
-                                e_abs = new_e;
-                            }
-                            is_retracted = true;
-                        }
                         out.push_str(&format!("G0 F{:.0} X{:.3} Y{:.3} Z{:.3}\n", travel_f, x, y, z));
                         last_xyz_mm = Some((x, y, z));
                     }
                     FDMOperation::ExtrudeLinear { from, to, volume } => {
-                        // Ensure at start position and unretracted
-                        let sx = from.x.get::<millimeter>() + x_off;
-                        let sy = from.y.get::<millimeter>() + y_off;
-                        let sz = from.z.get::<millimeter>();
-                        match last_xyz_mm {
-                            Some((lx, ly, lz)) => {
-                                if (lx - sx).abs() > 1e-6 || (ly - sy).abs() > 1e-6 || (lz - sz).abs() > 1e-6 {
-                                    out.push_str(&format!("G0 F{:.0} X{:.3} Y{:.3} Z{:.3}\n", travel_f, sx, sy, sz));
-                                }
-                            }
-                            None => {
-                                out.push_str(&format!("G0 F{:.0} X{:.3} Y{:.3} Z{:.3}\n", travel_f, sx, sy, sz));
-                            }
-                        }
-                        if use_retracts && is_retracted {
-                            if settings.use_firmware_retract { out.push_str("G11 ; unretract\n"); }
-                            else {
-                                let new_e = e_abs
-                                    + settings.retract_length.get::<millimeter>().max(0.0)
-                                    + settings.unretract_extra.get::<millimeter>().max(0.0);
-                                out.push_str(&format!("G1 F{:.0} E{:.5}\n", unretract_f, new_e));
-                                e_abs = new_e;
-                            }
-                            is_retracted = false;
-                        }
                         let tx = to.x.get::<millimeter>() + x_off;
                         let ty = to.y.get::<millimeter>() + y_off;
                         let tz = to.z.get::<millimeter>();
@@ -441,7 +560,6 @@ impl FDMPath {
                         e_abs += e_inc;
                         out.push_str(&format!("G1 F{:.0} X{:.3} Y{:.3} Z{:.3} E{:.5}\n", print_f, tx, ty, tz, e_abs));
                         last_xyz_mm = Some((tx, ty, tz));
-                        layer_had_extrusion = true;
                     }
                     FDMOperation::Dwell { duration } => {
                         let secs = duration.get::<second>();
@@ -453,22 +571,24 @@ impl FDMPath {
                         }
                     }
                     FDMOperation::Retract { length } => {
-                        if settings.use_firmware_retract { out.push_str("G10 ; retract\n"); }
-                        else {
+                        if settings.use_firmware_retract {
+                            // Firmware-managed retract (G10): do not touch absolute E
+                            out.push_str("G10 ; retract\n");
+                        } else {
                             let new_e = e_abs - length.get::<millimeter>().max(0.0);
                             out.push_str(&format!("G1 F{:.0} E{:.5}\n", retract_f, new_e));
                             e_abs = new_e;
                         }
-                        is_retracted = true;
                     }
                     FDMOperation::Unretract { length } => {
-                        if settings.use_firmware_retract { out.push_str("G11 ; unretract\n"); }
-                        else {
-                            let new_e = e_abs + length.get::<millimeter>().max(0.0) + settings.unretract_extra.get::<millimeter>().max(0.0);
+                        if settings.use_firmware_retract {
+                            // Firmware-managed unretract (G11): do not touch absolute E
+                            out.push_str("G11 ; unretract\n");
+                        } else {
+                            let new_e = e_abs + length.get::<millimeter>().max(0.0);
                             out.push_str(&format!("G1 F{:.0} E{:.5}\n", unretract_f, new_e));
                             e_abs = new_e;
                         }
-                        is_retracted = false;
                     }
                 }
             }
@@ -487,9 +607,6 @@ impl FDMPath {
                 out.push('\n');
             }
         } else {
-            if !settings.enable_retractions {
-                out.push_str("G1 F1800 E0 ; retract to zero (preview)\n");
-            }
             out.push_str("M107 ; fan off\n");
             out.push_str("M104 S0 ; turn off hotend\n");
             out.push_str("M140 S0 ; turn off bed\n");
@@ -515,6 +632,15 @@ impl FDMPath {
             }
         }
         out
+    }
+
+    // ---------- JSON import/export helpers ----------
+    pub fn to_json_pretty(&self) -> String {
+        serde_json::to_string_pretty(self).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    pub fn from_json_str(s: &str) -> Result<Self, String> {
+        serde_json::from_str::<FDMPath>(s).map_err(|e| e.to_string())
     }
 
     /// Build a simple hollow cube demo:
@@ -605,16 +731,7 @@ pub struct GcodeSettings {
     pub klipper_end_macro: String,   // e.g., "PRINT_END"
     pub klipper_bed_param: String,   // e.g., "BED"
     pub klipper_hotend_param: String,// e.g., "HOTEND0"
-    // Travel/retraction and ordering
-    pub enable_retractions: bool,     // gate for retraction and z-hop on travels
     pub use_firmware_retract: bool,   // if true, emit G10/G11; else use E-based absolute retractions
-    pub retract_length: Length,       // retract distance (filament axis)
-    pub unretract_extra: Length,      // extra prime on unretract
-    pub retract_speed: Velocity,      // retract speed (m/s)
-    pub unretract_speed: Velocity,    // unretract speed (m/s)
-    pub z_hop: Length,                // lift amount during travels
-    pub z_hop_speed: Velocity,        // z-hop speed (m/s)
-    pub nearest_neighbor_ordering: bool, // greedily order paths by nearest start, allowing reversal
 }
 
 impl Default for GcodeSettings {
@@ -636,15 +753,7 @@ impl Default for GcodeSettings {
             klipper_end_macro: "PRINT_END".to_string(),
             klipper_bed_param: "BED".to_string(),
             klipper_hotend_param: "HOTEND0".to_string(),
-            enable_retractions: false,
             use_firmware_retract: false,
-            retract_length: Length::new::<millimeter>(0.6),
-            unretract_extra: Length::new::<millimeter>(0.0),
-            retract_speed: Velocity::new::<meter_per_second>(0.035),
-            unretract_speed: Velocity::new::<meter_per_second>(0.030),
-            z_hop: Length::new::<millimeter>(0.0),
-            z_hop_speed: Velocity::new::<meter_per_second>(0.015),
-            nearest_neighbor_ordering: false,
         }
     }
 }

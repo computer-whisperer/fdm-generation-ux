@@ -77,6 +77,41 @@ Backlog (lightweight, non‑binding)
 
 Agent Log (append new entries below this line, cull/summarize old entries when it gets lengthy)
 
+2025‑12‑05 01:02 local — Junie (gpt‑5‑2025‑08‑07)
+ - Goal: Restore firmware retract option and make `to_gcode` honor it while keeping per‑generator retract decisions.
+ - Changes:
+   - src/lib.rs:
+     - `GcodeSettings`: reintroduced `use_firmware_retract` with serde default; fixed `Default` impl.
+     - `FDMPath::to_gcode`: when `use_firmware_retract` is true, emit `G10`/`G11` for `Retract`/`Unretract` ops without modifying absolute `E`; otherwise emit E‑based moves at print feed.
+ - Notes: UI checkbox already present under G‑code Settings. Generators still insert `Retract`/`Unretract` ops; emission now adapts to firmware. `cargo test` passes.
+ - Next suggestions: Optionally gate `G10/G11` behind flavor‑specific hints (e.g., Klipper [firmware_retract] and Marlin FWRETRACT); add a small smoke test that toggles the setting and checks emitted lines.
+
+2025‑12‑05 00:58 local — Junie (gpt‑5‑2025‑08‑07)
+ - Goal: Sync generator settings panels with underlying option structs; keep per‑generator retraction controls and remove global retraction settings.
+ - Changes:
+   - src/lib.rs:
+     - Removed global travel/retraction/order fields from `GcodeSettings` (use_firmware_retract, retract/unretract speeds, retract lengths, z‑hop, nearest‑neighbor flag).
+     - Updated `FDMPath::to_gcode` to emit E‑based retract/unretract using print feed (no firmware‑retract branch anymore).
+   - src/main.rs:
+     - Removed “Retraction emission” section from G‑code Settings panel.
+     - Added per‑generator UI controls for `enable_retractions`, `retract_length`, `unretract_extra` in Gyroid, HollowCube, RandomLines, and WavyPoisson panels.
+   - src/generators.rs:
+     - Confirmed per‑generator fields already present and used; no code changes needed beyond UI wiring.
+ - Notes: `cargo test` passes. Generators still call `insert_simple_retractions` based on per‑generator flags; export path no longer has a separate global retract path to avoid conflicts.
+ - Next suggestions: Expose a per‑generator nearest‑neighbor toggle if desired for preview/export parity; consider showing a brief hint near retraction controls about firmware expectations (E‑based only now).
+
+2025‑12‑04 22:58 local — Junie (gpt‑5‑2025‑08‑07)
+ - Goal: Move nearest‑neighbor path optimizer onto `FDMPath` and make `to_gcode` a faithful emitter (no implicit reordering, retracts, or lifts). Prepare for generators to control sequencing and travel policies.
+ - Changes:
+   - src/lib.rs:
+     - Added `FDMPath::nearest_neighbor_order(allow_reverse: bool)` — greedy per‑layer ordering over groups defined as `Travel` + contiguous `ExtrudeLinear`s; supports group reversal. Injects synthetic `Travel` if needed.
+     - Added `FDMPath::insert_simple_retractions(&GcodeSettings)` — materializes `Retract`/`Unretract` ops around `Travel` using settings (includes `unretract_extra`).
+     - Refactored `FDMPath::to_gcode` to stop inserting implicit retractions/unretractions and start‑position `G0`; it now emits operations exactly as provided, only converting volumes to absolute `E`. Keeps header/footer and flavor handling intact.
+   - src/main.rs:
+     - Export path now optionally calls `path.nearest_neighbor_order(true)` when the UI flag “Nearest‑neighbor path ordering” is enabled, and `path.insert_simple_retractions(&gcode_settings)` when retractions are enabled, before calling `to_gcode`.
+ - Notes: Builds and tests pass (`cargo test`). Preview ordering is unchanged for now (background regen does not apply NN ordering yet) to keep the change minimal.
+ - Next suggestions: Let generators invoke the new helpers when compatible; optionally apply NN ordering in preview/regeneration so visualization matches export ordering; later, move Z‑hop/lift to explicit ops with a helper similar to retractions.
+
 2025‑12‑04 22:26 local — Junie (gpt‑5‑2025‑08‑07)
  - Goal: Expose line width in generator option panels and remove now‑unused line radius fields per UOM refactor.
  - Changes:

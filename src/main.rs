@@ -29,7 +29,7 @@ use wasm_bindgen::prelude::*;
 use winit::platform::web::{WindowExtWebSys, WindowAttributesExtWebSys};
 
 // Reuse shared types and shader from the library crate to avoid duplication
-use gcode_mesh::{Camera, Spline, SHADER_WGSL, GcodeSettings, GcodeFlavor};
+use gcode_mesh::{Camera, Spline, SHADER_WGSL, GcodeSettings, GcodeFlavor, FDMPath};
 use uom::si::f32::{Length, Velocity};
 use uom::si::length::millimeter;
 use uom::si::velocity::meter_per_second;
@@ -48,6 +48,7 @@ use gcode_mesh::generators::{
 #[derive(Debug)]
 struct RegenResult {
     id: u64,
+    path: FDMPath,
     // On native, we do GPU upload off the main thread and return GPU buffers.
     // On wasm (no threads), we return CPU splines and upload on the main thread.
     #[cfg(not(target_arch = "wasm32"))]
@@ -498,11 +499,21 @@ struct App {
     // G-code export settings/state
     gcode_settings: GcodeSettings,
     last_export_info: Option<String>,
+    last_path_info: Option<String>,
     last_settings_info: Option<String>,
     #[cfg(target_arch = "wasm32")]
     export_gcode_open: bool,
     #[cfg(target_arch = "wasm32")]
     last_gcode_text: String,
+    // WASM path import/export modals
+    #[cfg(target_arch = "wasm32")]
+    export_path_open: bool,
+    #[cfg(target_arch = "wasm32")]
+    last_path_json: String,
+    #[cfg(target_arch = "wasm32")]
+    import_path_open: bool,
+    #[cfg(target_arch = "wasm32")]
+    import_path_text: String,
 
     // Background generation plumbing
     auto_regen: bool,
@@ -523,6 +534,9 @@ struct App {
     dbg_redraw: u32,
     #[cfg(target_arch = "wasm32")]
     dbg_input: u32,
+
+    // Cached FDM path (drives both preview and export)
+    current_path: Option<FDMPath>,
 }
 
 impl App {
@@ -713,11 +727,20 @@ impl App {
             // G-code
             gcode_settings: GcodeSettings::default(),
             last_export_info: None,
+            last_path_info: None,
             last_settings_info: None,
             #[cfg(target_arch = "wasm32")]
             export_gcode_open: false,
             #[cfg(target_arch = "wasm32")]
             last_gcode_text: String::new(),
+            #[cfg(target_arch = "wasm32")]
+            export_path_open: false,
+            #[cfg(target_arch = "wasm32")]
+            last_path_json: String::new(),
+            #[cfg(target_arch = "wasm32")]
+            import_path_open: false,
+            #[cfg(target_arch = "wasm32")]
+            import_path_text: String::new(),
             // Background job state
             auto_regen: true,
             pending_change: true,
@@ -736,6 +759,7 @@ impl App {
             dbg_redraw: 0,
             #[cfg(target_arch = "wasm32")]
             dbg_input: 0,
+            current_path: None,
         };
 
         // Try to auto-load saved G-code settings
@@ -994,6 +1018,19 @@ impl App {
                         if changed { self.gyroid_opts.face_overlap = Length::new::<millimeter>(overlap); }
                         if changed { regen_needed = true; }
                     });
+
+                    ui.separator();
+                    ui.collapsing("Travel/Retraction", |ui| {
+                        let mut any = false;
+                        any |= ui.checkbox(&mut self.gyroid_opts.enable_retractions, "Enable retractions on travels").changed();
+                        let mut r_mm = self.gyroid_opts.retract_length.get::<millimeter>();
+                        any |= ui.add(egui::Slider::new(&mut r_mm, 0.0..=5.0).text("retract length (mm)")).changed();
+                        if any { self.gyroid_opts.retract_length = Length::new::<millimeter>(r_mm); }
+                        let mut ue_mm = self.gyroid_opts.unretract_extra.get::<millimeter>();
+                        any |= ui.add(egui::Slider::new(&mut ue_mm, 0.0..=1.0).text("unretract extra (mm)")).changed();
+                        if any { self.gyroid_opts.unretract_extra = Length::new::<millimeter>(ue_mm); }
+                        if any { regen_needed = true; }
+                    });
                 }
                 GeneratorKind::HollowCube => {
                     ui.label("Hollow cube options");
@@ -1018,6 +1055,19 @@ impl App {
                             regen_needed = true;
                         }
                     }
+
+                    ui.separator();
+                    ui.collapsing("Travel/Retraction", |ui| {
+                        let mut any = false;
+                        any |= ui.checkbox(&mut self.hollow_opts.enable_retractions, "Enable retractions on travels").changed();
+                        let mut r_mm = self.hollow_opts.retract_length.get::<millimeter>();
+                        any |= ui.add(egui::Slider::new(&mut r_mm, 0.0..=5.0).text("retract length (mm)")).changed();
+                        if any { self.hollow_opts.retract_length = Length::new::<millimeter>(r_mm); }
+                        let mut ue_mm = self.hollow_opts.unretract_extra.get::<millimeter>();
+                        any |= ui.add(egui::Slider::new(&mut ue_mm, 0.0..=1.0).text("unretract extra (mm)")).changed();
+                        if any { self.hollow_opts.unretract_extra = Length::new::<millimeter>(ue_mm); }
+                        if any { regen_needed = true; }
+                    });
                 }
                 GeneratorKind::RandomLines => {
                     ui.label("Random lines (Poisson) options");
@@ -1109,6 +1159,19 @@ impl App {
                         if changed { self.random_opts.face_overlap = Length::new::<millimeter>(overlap); }
                         if changed { regen_needed = true; }
                     });
+
+                    ui.separator();
+                    ui.collapsing("Travel/Retraction", |ui| {
+                        let mut any = false;
+                        any |= ui.checkbox(&mut self.random_opts.enable_retractions, "Enable retractions on travels").changed();
+                        let mut r_mm = self.random_opts.retract_length.get::<millimeter>();
+                        any |= ui.add(egui::Slider::new(&mut r_mm, 0.0..=5.0).text("retract length (mm)")).changed();
+                        if any { self.random_opts.retract_length = Length::new::<millimeter>(r_mm); }
+                        let mut ue_mm = self.random_opts.unretract_extra.get::<millimeter>();
+                        any |= ui.add(egui::Slider::new(&mut ue_mm, 0.0..=1.0).text("unretract extra (mm)")).changed();
+                        if any { self.random_opts.unretract_extra = Length::new::<millimeter>(ue_mm); }
+                        if any { regen_needed = true; }
+                    });
                 }
                 GeneratorKind::WavyPoisson => {
                     ui.label("Wavy edges (Poisson) options");
@@ -1195,6 +1258,19 @@ impl App {
 
                     ui.separator();
                     ui.small("Side faces alternate automatically (±X omitted on X-line layers, ±Y omitted on Y-line layers). Infill lines clip to previous layer's edges ±overlap. Straight infill uses a keepout margin equal to the amplitude to avoid intersecting the wavy border. On solid bottom/top layers, orthogonal borders are omitted; those layers consist only of sinusoidal stripes.");
+
+                    ui.separator();
+                    ui.collapsing("Travel/Retraction", |ui| {
+                        let mut any = false;
+                        any |= ui.checkbox(&mut self.wavy_opts.enable_retractions, "Enable retractions on travels").changed();
+                        let mut r_mm = self.wavy_opts.retract_length.get::<millimeter>();
+                        any |= ui.add(egui::Slider::new(&mut r_mm, 0.0..=5.0).text("retract length (mm)")).changed();
+                        if any { self.wavy_opts.retract_length = Length::new::<millimeter>(r_mm); }
+                        let mut ue_mm = self.wavy_opts.unretract_extra.get::<millimeter>();
+                        any |= ui.add(egui::Slider::new(&mut ue_mm, 0.0..=1.0).text("unretract extra (mm)")).changed();
+                        if any { self.wavy_opts.unretract_extra = Length::new::<millimeter>(ue_mm); }
+                        if any { regen_needed = true; }
+                    });
                 }
             }
 
@@ -1326,66 +1402,16 @@ impl App {
                 } else {
                     ui.small("Marlin: start/end are emitted inline (no firmware macros).");
                 }
-
-                ui.separator();
-                ui.collapsing("Travel & Retraction", |ui| {
-                    ui.checkbox(&mut s.enable_retractions, "Enable retractions on travels");
-                    if s.enable_retractions {
-                        ui.horizontal(|ui| {
-                            ui.checkbox(&mut s.use_firmware_retract, "Use firmware retract (G10/G11)");
-                        });
-                        if s.use_firmware_retract && s.flavor == GcodeFlavor::Marlin {
-                            ui.small("Requires Marlin FWRETRACT to be enabled; otherwise disable and use E-based retract.");
-                        }
-                        if !s.use_firmware_retract {
-                            ui.horizontal(|ui| {
-                                ui.label("Retract (mm)");
-                                let mut v = s.retract_length.get::<millimeter>();
-                                if ui.add(egui::DragValue::new(&mut v).speed(0.05).clamp_range(0.0..=10.0)).changed() {
-                                    s.retract_length = Length::new::<millimeter>(v);
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label("Unretract extra (mm)");
-                                let mut v = s.unretract_extra.get::<millimeter>();
-                                if ui.add(egui::DragValue::new(&mut v).speed(0.05).clamp_range(0.0..=2.0)).changed() {
-                                    s.unretract_extra = Length::new::<millimeter>(v);
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label("Retract speed (mm/s)");
-                                let mut v_mm_s = s.retract_speed.get::<meter_per_second>() * 1000.0;
-                                if ui.add(egui::DragValue::new(&mut v_mm_s).speed(1.0).clamp_range(1.0..=200.0)).changed() {
-                                    s.retract_speed = Velocity::new::<meter_per_second>(v_mm_s / 1000.0);
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label("Unretract speed (mm/s)");
-                                let mut v_mm_s = s.unretract_speed.get::<meter_per_second>() * 1000.0;
-                                if ui.add(egui::DragValue::new(&mut v_mm_s).speed(1.0).clamp_range(1.0..=200.0)).changed() {
-                                    s.unretract_speed = Velocity::new::<meter_per_second>(v_mm_s / 1000.0);
-                                }
-                            });
-                        }
-                        ui.horizontal(|ui| {
-                            ui.label("Z hop (mm)");
-                            let mut v = s.z_hop.get::<millimeter>();
-                            if ui.add(egui::DragValue::new(&mut v).speed(0.05).clamp_range(0.0..=2.0)).changed() {
-                                s.z_hop = Length::new::<millimeter>(v);
-                            }
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Z hop speed (mm/s)");
-                            let mut v_mm_s = s.z_hop_speed.get::<meter_per_second>() * 1000.0;
-                            if ui.add(egui::DragValue::new(&mut v_mm_s).speed(1.0).clamp_range(1.0..=200.0)).changed() {
-                                s.z_hop_speed = Velocity::new::<meter_per_second>(v_mm_s / 1000.0);
-                            }
-                        });
-                    }
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut s.use_firmware_retract, "Use firmware retract (G10/G11)");
                 });
+                if s.use_firmware_retract && s.flavor == GcodeFlavor::Marlin {
+                    ui.small("Requires Marlin FWRETRACT to be enabled; otherwise disable and use E-based retract.");
+                }
+
 
                 ui.separator();
-                ui.checkbox(&mut s.nearest_neighbor_ordering, "Nearest-neighbor path ordering (allow path reversal)");
+                // Per-generator retraction settings are now configured within each generator panel.
 
                 ui.separator();
                 ui.horizontal(|ui| {
@@ -1411,41 +1437,95 @@ impl App {
 
                 ui.separator();
                 if ui.button("Export G-code").clicked() {
-                    // Build a fresh FDMPath using current generator + options
-                    let path = match self.generator {
-                        GeneratorKind::Gyroid => generate_gyroid_cube_with(&self.gyroid_opts),
-                        GeneratorKind::HollowCube => generate_hollow_cube_with(&self.hollow_opts),
-                        GeneratorKind::RandomLines => generate_random_lines_cube_with(&self.random_opts),
-                        GeneratorKind::WavyPoisson => generate_wavy_poisson_cube_with(&self.wavy_opts),
-                    };
-                    let g = path.to_gcode(&self.gcode_settings);
+                    // Export from cached path
+                    if let Some(ref path) = self.current_path {
+                        let g = path.to_gcode(&self.gcode_settings);
 
-                    #[cfg(not(target_arch = "wasm32"))]
-                    {
-                        use std::fs;
-                        use std::path::PathBuf;
-                        let mut p = PathBuf::from("dist");
-                        let _ = fs::create_dir_all(&p);
-                        p.push("preview.gcode");
-                        match fs::write(&p, g.as_bytes()) {
-                            Ok(_) => {
-                                self.last_export_info = Some(format!("Saved: {}", p.display()));
-                            }
-                            Err(e) => {
-                                self.last_export_info = Some(format!("Failed to save: {}", e));
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            use std::fs;
+                            use std::path::PathBuf;
+                            let mut p = PathBuf::from("dist");
+                            let _ = fs::create_dir_all(&p);
+                            p.push("preview.gcode");
+                            match fs::write(&p, g.as_bytes()) {
+                                Ok(_) => {
+                                    self.last_export_info = Some(format!("Saved: {}", p.display()));
+                                }
+                                Err(e) => {
+                                    self.last_export_info = Some(format!("Failed to save: {}", e));
+                                }
                             }
                         }
-                    }
-                    #[cfg(target_arch = "wasm32")]
-                    {
-                        self.last_gcode_text = g;
-                        self.export_gcode_open = true;
-                        self.last_export_info = Some("Generated (copy from modal)".to_string());
+                        #[cfg(target_arch = "wasm32")]
+                        {
+                            self.last_gcode_text = g;
+                            self.export_gcode_open = true;
+                            self.last_export_info = Some("Generated (copy from modal)".to_string());
+                        }
+                    } else {
+                        self.last_export_info = Some("No generated path. Click Generate first.".to_string());
                     }
                 }
                 if let Some(info) = &self.last_export_info {
                     ui.label(info);
                 }
+
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Export Path (.json)").clicked() {
+                        if let Some(ref path) = self.current_path {
+                            let json = path.to_json_pretty();
+                            #[cfg(not(target_arch = "wasm32"))]
+                            {
+                                use std::fs;
+                                use std::path::PathBuf;
+                                let mut p = PathBuf::from("dist");
+                                let _ = fs::create_dir_all(&p);
+                                p.push("path.json");
+                                match fs::write(&p, json.as_bytes()) {
+                                    Ok(_) => { self.last_path_info = Some(format!("Saved path: {}", p.display())); }
+                                    Err(e) => { self.last_path_info = Some(format!("Failed to save path: {}", e)); }
+                                }
+                            }
+                            #[cfg(target_arch = "wasm32")]
+                            {
+                                self.last_path_json = json;
+                                self.export_path_open = true;
+                                self.last_path_info = Some("Path JSON ready (copy from modal)".to_string());
+                            }
+                        } else {
+                            self.last_path_info = Some("No generated path to export".to_string());
+                        }
+                    }
+                    if ui.button("Import Path (.json)").clicked() {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            use std::fs;
+                            use std::path::PathBuf;
+                            let mut p = PathBuf::from("dist");
+                            p.push("path.json");
+                            match fs::read_to_string(&p) {
+                                Ok(s) => match FDMPath::from_json_str(&s) {
+                                    Ok(path) => {
+                                        let splines = path.generate_splines();
+                                        self.current_path = Some(path);
+                                        self.apply_splines(splines);
+                                        self.last_path_info = Some(format!("Loaded path: {}", p.display()));
+                                    }
+                                    Err(e) => { self.last_path_info = Some(format!("Failed to parse: {}", e)); }
+                                },
+                                Err(e) => { self.last_path_info = Some(format!("Failed to read: {}", e)); }
+                            }
+                        }
+                        #[cfg(target_arch = "wasm32")]
+                        {
+                            self.import_path_open = true;
+                            self.import_path_text.clear();
+                        }
+                    }
+                });
+                if let Some(info) = &self.last_path_info { ui.label(info); }
             }); // end G-code Settings collapsing
             }); // end ScrollArea
         }); // end SidePanel
@@ -1475,6 +1555,65 @@ impl App {
                     }
                 });
             self.export_gcode_open = open;
+        }
+
+        // Web-only: modal with Path JSON
+        #[cfg(target_arch = "wasm32")]
+        if self.export_path_open {
+            let mut open = self.export_path_open;
+            egui::Window::new("Exported Path JSON")
+                .open(&mut open)
+                .default_size(egui::vec2(600.0, 400.0))
+                .show(&self.egui_ctx, |ui| {
+                    ui.label("Copy the JSON below and save as path.json");
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        let editor = egui::TextEdit::multiline(&mut self.last_path_json)
+                            .code_editor()
+                            .desired_rows(20)
+                            .lock_focus(true)
+                            .desired_width(f32::INFINITY);
+                        ui.add(editor);
+                    });
+                    if ui.button("Copy to clipboard").clicked() {
+                        ui.output_mut(|o| o.copied_text = self.last_path_json.clone());
+                    }
+                });
+            self.export_path_open = open;
+        }
+
+        // Web-only: modal to import Path JSON
+        #[cfg(target_arch = "wasm32")]
+        if self.import_path_open {
+            let mut open = self.import_path_open;
+            egui::Window::new("Import Path JSON")
+                .open(&mut open)
+                .default_size(egui::vec2(600.0, 400.0))
+                .show(&self.egui_ctx, |ui| {
+                    ui.label("Paste JSON and click Load");
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        let editor = egui::TextEdit::multiline(&mut self.import_path_text)
+                            .code_editor()
+                            .desired_rows(20)
+                            .lock_focus(true)
+                            .desired_width(f32::INFINITY);
+                        ui.add(editor);
+                    });
+                    if ui.button("Load").clicked() {
+                        match FDMPath::from_json_str(&self.import_path_text) {
+                            Ok(path) => {
+                                let splines = path.generate_splines();
+                                self.current_path = Some(path);
+                                self.apply_splines(splines);
+                                self.last_path_info = Some("Path loaded".to_string());
+                                self.import_path_open = false;
+                            }
+                            Err(e) => {
+                                self.last_path_info = Some(format!("Failed to parse: {}", e));
+                            }
+                        }
+                    }
+                });
+            self.import_path_open = open;
         }
     }
 
@@ -1575,7 +1714,7 @@ impl App {
                 }
 
                 if flag.load(Ordering::Relaxed) { return; }
-                let _ = tx_upload.send(RegenResult { id, gpu_splines, layer_max_available });
+                let _ = tx_upload.send(RegenResult { id, path, gpu_splines, layer_max_available });
             });
         }
 
@@ -1589,7 +1728,7 @@ impl App {
                 GeneratorKind::WavyPoisson => generate_wavy_poisson_cube_with(&wavy_opts),
             };
             let splines = path.generate_splines();
-            let _ = tx.send(RegenResult { id, splines });
+            let _ = tx.send(RegenResult { id, path, splines });
         }
     }
 
@@ -1610,6 +1749,7 @@ impl App {
             GeneratorKind::WavyPoisson => generate_wavy_poisson_cube_with(&self.wavy_opts),
         };
         let splines = path.generate_splines();
+        self.current_path = Some(path);
         self.apply_splines(splines);
     }
 
@@ -1713,10 +1853,14 @@ impl App {
                 if msg.id == active_id {
                     #[cfg(not(target_arch = "wasm32"))]
                     {
+                        let path = msg.path;
+                        self.current_path = Some(path);
                         self.apply_gpu_splines(msg.gpu_splines, msg.layer_max_available);
                     }
                     #[cfg(target_arch = "wasm32")]
                     {
+                        let path = msg.path;
+                        self.current_path = Some(path);
                         self.apply_splines(msg.splines);
                     }
                     self.active_job_id = None;
