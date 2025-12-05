@@ -706,6 +706,320 @@ pub fn generate_random_lines_cube(
     generate_random_lines_cube_with(&opts)
 }
 
+// ---------------------- Wavy Edges (Poisson) Cube ----------------------
+
+#[derive(Clone, Debug)]
+pub struct WavyPoissonOptions {
+    pub side_x: f32,
+    pub side_y: f32,
+    pub side_z: f32,
+    pub layer_height: f32,
+    pub line_radius: f32,
+    /// Poisson rate (expected lines per 1.0 unit) along the injection axis.
+    pub density: f32,
+    /// Deterministic seed for RNG.
+    pub seed: u64,
+
+    /// Sinusoid amplitude (scene units) orthogonal to each edge.
+    pub amplitude: f32,
+    /// Horizontal spatial frequencies (cycles per scene unit) for X- and Y-spanning edges.
+    pub freq_x_cyc_per_unit: f32,
+    pub freq_y_cyc_per_unit: f32,
+    /// Vertical phase advance: cycles per scene unit of Z.
+    pub vert_phase_cyc_per_unit: f32,
+    /// Sampling density: samples per full sine cycle when discretizing curves.
+    pub samples_per_cycle: f32,
+
+    // Top/Bottom face toggles and fill parameters
+    pub perimeter_bottom: bool,
+    pub perimeter_top: bool,
+    pub face_fill_spacing: f32,
+    pub face_overlap: f32,
+}
+
+impl Default for WavyPoissonOptions {
+    fn default() -> Self {
+        Self {
+            side_x: 1.0,
+            side_y: 1.0,
+            side_z: 1.0,
+            layer_height: 0.05,
+            line_radius: 0.006,
+            density: 40.0,
+            seed: 1,
+            amplitude: 0.003,
+            freq_x_cyc_per_unit: 2.0, // cycles per unit along X edges
+            freq_y_cyc_per_unit: 2.0, // cycles per unit along Y edges
+            vert_phase_cyc_per_unit: 0.25, // quarter turn per unit Z by default
+            samples_per_cycle: 24.0,
+            perimeter_bottom: false,
+            perimeter_top: false,
+            face_fill_spacing: 0.015,
+            face_overlap: 0.003,
+        }
+    }
+}
+
+/// Generate a rectangular prism whose exterior side edges are sinusoidal and
+/// alternate which pair is present each layer, while infill lines are placed
+/// via a 1D Poisson process and clipped to the previous layer's edge positions.
+pub fn generate_wavy_poisson_cube_with(o: &WavyPoissonOptions) -> FDMPath {
+    let half_x = 0.5 * o.side_x;
+    let half_y = 0.5 * o.side_y;
+    let min_x = -half_x;
+    let max_x = half_x;
+    let min_y = -half_y;
+    let max_y = half_y;
+
+    let total_height = o.side_z.max(0.0);
+    let num_layers = (total_height / o.layer_height).round().max(1.0) as usize;
+
+    // Helper closures for edge equations at a given Z phase.
+    // Edge phase offsets (turns) so the crest rotates around the perimeter as Z increases:
+    // bottom=0, right=0.25, top=0.5, left=0.75 turns.
+    let two_pi: f32 = std::f32::consts::TAU;
+    let phase_offsets_turns = [0.0_f32, 0.25_f32, 0.5_f32, 0.75_f32];
+
+    // Sampling counts per edge based on cycles across that edge.
+    let samples_for_cycles = |cycles: f32, spp: f32| -> usize {
+        let c = cycles.max(0.0);
+        let n = (spp.max(4.0) * c).ceil() as usize;
+        n.max(16)
+    };
+
+    let mut layers = Vec::with_capacity(num_layers);
+
+    for li in 0..num_layers {
+        let z = li as f32 * o.layer_height;
+        let is_bottom_layer = li == 0;
+        let is_top_layer = li + 1 == num_layers;
+
+        // Phase accumulated with Z in turns, then converted to radians where needed
+        let phase_turns_z = o.vert_phase_cyc_per_unit * z;
+        // Amplitude shorthand used by side borders and face-fill stripes
+        let amp = o.amplitude;
+
+        // Orientation this layer
+        let is_x_line_layer = (li % 2) == 0; // even: X-spanning infill; odd: Y-spanning
+
+        // Side-overlap distance for extending into omitted region when applicable
+        let mut side_overlap = o.face_overlap.max(0.0);
+        let side_max_ol = 0.25 * o.side_x.max(o.side_y);
+        if side_overlap > side_max_ol { side_overlap = side_max_ol; }
+
+        // We always alternate side-wall omission.
+        let extend_x = is_x_line_layer;
+        let extend_y = !is_x_line_layer;
+
+        // Collect polylines by category for ordering
+        let mut infill_polys: Vec<Polyline> = Vec::new();
+        let mut side_perimeter_polys: Vec<Polyline> = Vec::new();
+        let mut face_fill_polys: Vec<Polyline> = Vec::new();
+
+        // ---------- Infill via Poisson, clipped to previous layer's edges ----------
+        let skip_infill_here = (is_bottom_layer && o.perimeter_bottom) || (is_top_layer && o.perimeter_top);
+        if !skip_infill_here {
+            // Random line positions along orthogonal axis
+            let lambda = o.density.max(0.0);
+            if lambda > 0.0 {
+                let orient_flag = (li as u64) & 1;
+                let seed = o.seed ^ (li as u64).wrapping_mul(0xA0761D6478BD642F) ^ (orient_flag.wrapping_mul(0xE7037ED1A0B428DB));
+                let mut rng = SplitMix64::new(seed);
+                let exp_gap = |rng: &mut SplitMix64, rate: f32| -> f32 {
+                    let mut u = rng.next_f32();
+                    if u <= 0.0 { u = 1e-7; }
+                    if u >= 1.0 { u = 1.0 - 1e-7; }
+                    -u.ln() / rate
+                };
+
+                // Previous layer Z and phases for edge functions used to clip
+                let z_prev = if li > 0 { (li as f32 - 1.0) * o.layer_height } else { z };
+                let phase_turns_prev = o.vert_phase_cyc_per_unit * z_prev;
+
+                if is_x_line_layer {
+                    // X-spanning lines, random Y positions with keepout from wavy bottom/top
+                    let mut keepout = o.amplitude.abs();
+                    let half_extent = 0.5 * (max_y - min_y).max(0.0);
+                    if keepout > half_extent { keepout = half_extent; }
+                    let inj_min = (min_y + keepout).min(max_y);
+                    let inj_max = (max_y - keepout).max(min_y);
+                    if inj_min + 1e-6 <= inj_max {
+                        let mut y = inj_min + exp_gap(&mut rng, lambda);
+                        while y <= inj_max + 1e-6 {
+                            // Compute bounds from previous layer's left/right edges at this y
+                            let arg = two_pi * (o.freq_y_cyc_per_unit * y + phase_turns_prev);
+                            let x_left = min_x + o.amplitude * (arg + two_pi * phase_offsets_turns[3]).sin(); // left edge (index 3)
+                            let x_right = max_x + o.amplitude * (arg + two_pi * phase_offsets_turns[1]).sin(); // right edge (index 1)
+                            let mut x0 = x_left - side_overlap;
+                            let mut x1 = x_right + side_overlap;
+                            if li == 0 {
+                                // No previous layer: fall back to straight extents
+                                x0 = if extend_x { min_x - side_overlap } else { min_x };
+                                x1 = if extend_x { max_x + side_overlap } else { max_x };
+                            }
+                            infill_polys.push(Polyline { points: vec![Vec3::new(x0, y, z), Vec3::new(x1, y, z)], radius: o.line_radius });
+                            y += exp_gap(&mut rng, lambda);
+                        }
+                    }
+                } else {
+                    // Y-spanning lines, random X positions with keepout from wavy left/right
+                    let mut keepout = o.amplitude.abs();
+                    let half_extent = 0.5 * (max_x - min_x).max(0.0);
+                    if keepout > half_extent { keepout = half_extent; }
+                    let inj_min = (min_x + keepout).min(max_x);
+                    let inj_max = (max_x - keepout).max(min_x);
+                    if inj_min + 1e-6 <= inj_max {
+                        let mut x = inj_min + exp_gap(&mut rng, lambda);
+                        while x <= inj_max + 1e-6 {
+                            // Bounds from previous layer's bottom/top edges at this x
+                            let arg = two_pi * (o.freq_x_cyc_per_unit * x + phase_turns_prev);
+                            let y_bottom = min_y + o.amplitude * (arg + two_pi * phase_offsets_turns[0]).sin(); // bottom (index 0)
+                            let y_top = max_y + o.amplitude * (arg + two_pi * phase_offsets_turns[2]).sin(); // top (index 2)
+                            let mut y0 = y_bottom - side_overlap;
+                            let mut y1 = y_top + side_overlap;
+                            if li == 0 {
+                                y0 = if extend_y { min_y - side_overlap } else { min_y };
+                                y1 = if extend_y { max_y + side_overlap } else { max_y };
+                            }
+                            infill_polys.push(Polyline { points: vec![Vec3::new(x, y0, z), Vec3::new(x, y1, z)], radius: o.line_radius });
+                            x += exp_gap(&mut rng, lambda);
+                        }
+                    }
+                }
+            }
+        }
+
+        // ---------- Side perimeters: sinusoidal edges with alternating omission ----------
+        // On solid bottom/top layers, omit orthogonal borders entirely to avoid
+        // any crossings within that layer; these layers should consist only of
+        // the sinusoidal stripes of the solid face fill.
+        let omit_side_borders_this_layer = (is_bottom_layer && o.perimeter_bottom) || (is_top_layer && o.perimeter_top);
+        if !omit_side_borders_this_layer {
+            // bottom/top edges (vary x)
+            if is_x_line_layer {
+                // Include bottom and top; omit left/right
+                // Bottom edge
+                let cycles_x = o.freq_x_cyc_per_unit * (max_x - min_x);
+                let n = samples_for_cycles(cycles_x, o.samples_per_cycle);
+                let mut pts = Vec::with_capacity(n);
+                let x0 = min_x - if extend_x { side_overlap } else { 0.0 };
+                let x1 = max_x + if extend_x { side_overlap } else { 0.0 };
+                for i in 0..n {
+                    let t = i as f32 / (n - 1).max(1) as f32;
+                    let x = x0 + t * (x1 - x0);
+                    let arg = two_pi * (o.freq_x_cyc_per_unit * x + phase_turns_z + phase_offsets_turns[0]);
+                    let y = min_y + amp * arg.sin();
+                    pts.push(Vec3::new(x, y, z));
+                }
+                side_perimeter_polys.push(Polyline { points: pts, radius: o.line_radius });
+
+                // Top edge
+                let mut pts2 = Vec::with_capacity(n);
+                for i in 0..n {
+                    let t = i as f32 / (n - 1).max(1) as f32;
+                    let x = x0 + t * (x1 - x0);
+                    let arg = two_pi * (o.freq_x_cyc_per_unit * x + phase_turns_z + phase_offsets_turns[2]);
+                    let y = max_y + amp * arg.sin();
+                    pts2.push(Vec3::new(x, y, z));
+                }
+                side_perimeter_polys.push(Polyline { points: pts2, radius: o.line_radius });
+            } else {
+                // Include left and right; omit bottom/top
+                let cycles_y = o.freq_y_cyc_per_unit * (max_y - min_y);
+                let n = samples_for_cycles(cycles_y, o.samples_per_cycle);
+                let y0 = min_y - if extend_y { side_overlap } else { 0.0 };
+                let y1 = max_y + if extend_y { side_overlap } else { 0.0 };
+
+                // Right edge
+                let mut pts = Vec::with_capacity(n);
+                for i in 0..n {
+                    let t = i as f32 / (n - 1).max(1) as f32;
+                    let y = y0 + t * (y1 - y0);
+                    let arg = two_pi * (o.freq_y_cyc_per_unit * y + phase_turns_z + phase_offsets_turns[1]);
+                    let x = max_x + amp * arg.sin();
+                    pts.push(Vec3::new(x, y, z));
+                }
+                side_perimeter_polys.push(Polyline { points: pts, radius: o.line_radius });
+
+                // Left edge
+                let mut pts2 = Vec::with_capacity(n);
+                for i in 0..n {
+                    let t = i as f32 / (n - 1).max(1) as f32;
+                    let y = y0 + t * (y1 - y0);
+                    let arg = two_pi * (o.freq_y_cyc_per_unit * y + phase_turns_z + phase_offsets_turns[3]);
+                    let x = min_x + amp * arg.sin();
+                    pts2.push(Vec3::new(x, y, z));
+                }
+                side_perimeter_polys.push(Polyline { points: pts2, radius: o.line_radius });
+            }
+        }
+
+        // ---------- Solid top/bottom layers: sinusoidal stripes ----------
+        let mut spacing = o.face_fill_spacing.max(0.0);
+        if spacing <= 1e-6 { spacing = 1e-3; }
+        let mut overlap = o.face_overlap.max(0.0);
+        let max_ol = 0.25 * o.side_x.max(o.side_y);
+        if overlap > max_ol { overlap = max_ol; }
+
+        if is_bottom_layer && o.perimeter_bottom {
+            // Vertical sinusoidal stripes: x(y) modulated like the left/right edges (phase = bottom)
+            let cycles_y = o.freq_y_cyc_per_unit * (max_y - min_y);
+            let n = samples_for_cycles(cycles_y, o.samples_per_cycle);
+            let y0 = min_y - overlap;
+            let y1 = max_y + overlap;
+            let mut x = min_x;
+            while x <= max_x + 1e-6 {
+                let mut pts = Vec::with_capacity(n);
+                for i in 0..n {
+                    let t = i as f32 / (n - 1).max(1) as f32;
+                    let y = y0 + t * (y1 - y0);
+                    let arg = two_pi * (o.freq_y_cyc_per_unit * y + phase_turns_z + phase_offsets_turns[0]);
+                    let xw = x + amp * arg.sin();
+                    pts.push(Vec3::new(xw, y, z));
+                }
+                face_fill_polys.push(Polyline { points: pts, radius: o.line_radius });
+                x += spacing;
+            }
+        }
+        if is_top_layer && o.perimeter_top {
+            // Horizontal sinusoidal stripes: y(x) modulated like the top edge (phase = top)
+            let cycles_x = o.freq_x_cyc_per_unit * (max_x - min_x);
+            let n = samples_for_cycles(cycles_x, o.samples_per_cycle);
+            let x0 = min_x - overlap;
+            let x1 = max_x + overlap;
+            let mut y = min_y;
+            while y <= max_y + 1e-6 {
+                let mut pts = Vec::with_capacity(n);
+                for i in 0..n {
+                    let t = i as f32 / (n - 1).max(1) as f32;
+                    let x = x0 + t * (x1 - x0);
+                    let arg = two_pi * (o.freq_x_cyc_per_unit * x + phase_turns_z + phase_offsets_turns[2]);
+                    let yw = y + amp * arg.sin();
+                    pts.push(Vec3::new(x, yw, z));
+                }
+                face_fill_polys.push(Polyline { points: pts, radius: o.line_radius });
+                y += spacing;
+            }
+        }
+
+        // ---------- Ordering ----------
+        let mut polylines: Vec<Polyline> = Vec::new();
+        if is_bottom_layer {
+            polylines.extend(side_perimeter_polys);
+            polylines.extend(infill_polys);
+            polylines.extend(face_fill_polys);
+        } else {
+            polylines.extend(infill_polys);
+            polylines.extend(side_perimeter_polys);
+            polylines.extend(face_fill_polys);
+        }
+
+        layers.push(FDMLayer { z, polylines });
+    }
+
+    FDMPath { layers }
+}
+
 // Simple marching-squares implementation for a rectangular grid of samples.
 // The grid is (nx+1) by (ny+1) samples over [min_x,max_x]×[min_y,max_y].
 // Returns a list of open contour polylines; each polyline is Vec<(x, y)>.

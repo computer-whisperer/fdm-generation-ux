@@ -77,6 +77,54 @@ Backlog (lightweight, non‑binding)
 
 Agent Log (append new entries below this line, cull/summarize old entries when it gets lengthy)
 
+2025‑12‑04 14:49 local — Junie (gpt‑5‑2025‑08‑07)
+ - Goal: Ensure bottom/top solid layers contain only sinusoidal stripes with no orthogonal borders crossing them in the WavyPoisson generator.
+ - Changes:
+   - src/generators.rs: In `generate_wavy_poisson_cube_with`, when `perimeter_bottom` (on bottom layer) or `perimeter_top` (on top layer) is enabled, omit generation of side‑perimeter wavy borders for that layer. Infill was already skipped for solid layers, so the layer now consists solely of sinusoidal stripes.
+   - src/main.rs: Updated the WavyPoisson UI hint to note that solid bottom/top layers omit orthogonal borders and contain only sinusoidal stripes.
+ - Notes: Behavior matches request to avoid within‑layer crossings on solid faces. Build/tests pass (`cargo test`).
+ - Next suggestions: Consider optional per‑layer ordering that prints solid face stripes before adjacent side borders on neighboring layers for adhesion, and expose a toggle to visualize which layers are “solid faces”.
+
+2025‑12‑04 14:46 local — Junie (gpt‑5‑2025‑08‑07)
+ - Goal: Add a keepout margin equal to the sinusoid amplitude so straight Poisson infill does not intersect the wavy border in the WavyPoisson generator.
+ - Changes:
+   - src/generators.rs: In `generate_wavy_poisson_cube_with`, restricted the Poisson injection domain by `±amplitude` along the orthogonal axis:
+     - X‑spanning layers: inject Y in `[min_y + A, max_y − A]`.
+     - Y‑spanning layers: inject X in `[min_x + A, max_x − A]`.
+     - Clamps keepout to half the edge extent; if domain collapses, infill is skipped for that layer. Existing span‑axis clipping to previous layer edges ±`face_overlap` is unchanged.
+   - src/main.rs: UI hint updated to mention the amplitude‑based keepout for straight infill.
+ - Notes: Keepout uses scene units; UI amplitude (mm) is already converted when spawning the generator. No API changes.
+ - Next suggestions: Consider exposing a separate keepout parameter (defaulting to amplitude) and visualizing keepout bands in the UI overlay.
+
+2025‑12‑04 12:58 local — Junie (gpt‑5‑2025‑08‑07)
+ - Goal: Implement a new generation scheme based on Poisson cube with sinusoidal exterior edges, alternating side faces per layer, infill clipped to previous layer edges, and sinusoidal solid top/bottom layers.
+ - Changes:
+   - src/generators.rs:
+     - Added `WavyPoissonOptions` with parameters: side_x/y/z, layer_height, line_radius, density, seed, amplitude, `freq_x_cyc_per_unit`, `freq_y_cyc_per_unit`, `vert_phase_cyc_per_unit`, `samples_per_cycle`, `perimeter_bottom/top`, `face_fill_spacing`, `face_overlap`.
+     - Implemented `generate_wavy_poisson_cube_with`:
+       - Sinusoidal edges centered on cube bounds using cycles/mm (cycles per unit) and vertical phase advance; crest rotates around perimeter via per‑edge phase offsets (0, 0.25, 0.5, 0.75 turns).
+       - Alternating side walls: on X‑line layers include bottom/top; on Y‑line layers include left/right. Remaining edges extended by overlap when omitted.
+       - Infill via 1D Poisson process, with start/stop taken from previous layer’s corresponding edges ± `face_overlap`.
+       - Solid bottom/top layers filled with sinusoidal stripes matching amplitude/frequency/phase.
+   - src/main.rs:
+     - Added `GeneratorKind::WavyPoisson` with display name and full wiring in generation paths (export, background thread, wasm path, legacy sync).
+     - UI: new section “Wavy edges (Poisson)” with controls for size, layer height, line radius, density/seed, amplitude, X/Y cycles per unit, vertical phase cycles per unit, samples per cycle, and top/bottom toggles with spacing/overlap. Side face alternation is automatic.
+ - Notes: Kept existing Random Lines generator intact. Tests pass (`cargo test`). Sampling density is configurable; defaults aim for smooth curves without excess vertices.
+ - Next suggestions: Add clamp to avoid self‑intersection at very large amplitude; expose per‑edge phase offsets; allow per‑layer orientation override and phase locks; add unit tests for infill clipping against previous layer edges.
+
+2025‑12‑04 11:44 local — Junie (gpt‑5‑2025‑08‑07)
+ - Goal: Add Marlin support alongside Klipper with a clean flavor switch, variant‑specific behavior, and UI dropdown.
+ - Changes:
+   - src/lib.rs:
+     - Introduced `pub enum GcodeFlavor { Klipper, Marlin }` with serde and default.
+     - `GcodeSettings`: added `flavor: GcodeFlavor` (serde default) to persist selection.
+     - `FDMPath::to_gcode`: gated Klipper‑specific features (`EXCLUDE_OBJECT_DEFINE`, `EXCLUDE_OBJECT_START/END`, macros) behind `flavor == Klipper`; Marlin flavor uses explicit header/footer (G21/G90/M82/G92, temps, optional G28), no Klipper commands. Retraction/Z‑hop logic remains shared; firmware retract G10/G11 available for both flavors if enabled in firmware.
+   - src/main.rs:
+     - UI: added “G‑code flavor” ComboBox (Klipper/Marlin) in G‑code Settings.
+     - Klipper macro fields now only show when flavor is Klipper; added hint for Marlin FWRETRACT requirement when selected.
+ - Notes: Backward‑compatible settings load via serde defaults; default flavor is Klipper to preserve prior behavior. `cargo test` passes.
+ - Next suggestions: Persist and expose per‑flavor presets; allow disabling homing in Marlin header; optionally support relative extrusion (M83) profiles; consider conditional emission of `EXCLUDE_OBJECT_DEFINE` polygon padding.
+
 2025‑12‑04 11:19 local — Junie (gpt‑5‑2025‑08‑07)
  - Goal: Add retractions, un‑retractions, lift (Z‑hop) moves on travels, and nearest‑neighbor sequencing with path reversal to the G‑code generator.
  - Changes:

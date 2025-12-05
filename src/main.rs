@@ -29,14 +29,16 @@ use wasm_bindgen::prelude::*;
 use winit::platform::web::{WindowExtWebSys, WindowAttributesExtWebSys};
 
 // Reuse shared types and shader from the library crate to avoid duplication
-use gcode_mesh::{Camera, Spline, SHADER_WGSL, GcodeSettings};
+use gcode_mesh::{Camera, Spline, SHADER_WGSL, GcodeSettings, GcodeFlavor};
 use gcode_mesh::generators::{
     GyroidOptions,
     HollowCubeOptions,
     RandomLinesOptions,
+    WavyPoissonOptions,
     generate_gyroid_cube_with,
     generate_hollow_cube_with,
     generate_random_lines_cube_with,
+    generate_wavy_poisson_cube_with,
 };
 
 // Result sent back from the background generator thread
@@ -60,6 +62,7 @@ enum GeneratorKind {
     Gyroid,
     HollowCube,
     RandomLines,
+    WavyPoisson,
 }
 
 impl GeneratorKind {
@@ -68,6 +71,7 @@ impl GeneratorKind {
             GeneratorKind::Gyroid => "Gyroid",
             GeneratorKind::HollowCube => "Hollow cube",
             GeneratorKind::RandomLines => "Random lines (Poisson)",
+            GeneratorKind::WavyPoisson => "Wavy edges (Poisson)",
         }
     }
 }
@@ -486,6 +490,7 @@ struct App {
     gyroid_opts: GyroidOptions,
     hollow_opts: HollowCubeOptions,
     random_opts: RandomLinesOptions,
+    wavy_opts: WavyPoissonOptions,
 
     // G-code export settings/state
     gcode_settings: GcodeSettings,
@@ -658,6 +663,13 @@ impl App {
         gyroid_opts.iso_level = 0.0;
         let hollow_opts = HollowCubeOptions::default();
         let random_opts = RandomLinesOptions::default();
+        let mut wavy_opts = WavyPoissonOptions::default();
+        // Mirror common defaults to keep visual scale similar
+        wavy_opts.side_x = 1.0;
+        wavy_opts.side_y = 1.0;
+        wavy_opts.side_z = 1.0;
+        wavy_opts.layer_height = 0.05;
+        wavy_opts.line_radius = 0.006;
 
         // Channel for regeneration results
         let (regen_tx, regen_rx) = mpsc::channel::<RegenResult>();
@@ -700,6 +712,7 @@ impl App {
             gyroid_opts,
             hollow_opts,
             random_opts,
+            wavy_opts,
             // G-code
             gcode_settings: GcodeSettings::default(),
             last_export_info: None,
@@ -913,6 +926,7 @@ impl App {
                     ui.selectable_value(&mut self.generator, GeneratorKind::Gyroid, "Gyroid");
                     ui.selectable_value(&mut self.generator, GeneratorKind::HollowCube, "Hollow cube");
                     ui.selectable_value(&mut self.generator, GeneratorKind::RandomLines, "Random lines (Poisson)");
+                    ui.selectable_value(&mut self.generator, GeneratorKind::WavyPoisson, "Wavy edges (Poisson)");
                 });
             if self.generator != prev_gen { regen_needed = true; }
 
@@ -1030,6 +1044,56 @@ impl App {
                         if changed { regen_needed = true; }
                     });
                 }
+                GeneratorKind::WavyPoisson => {
+                    ui.label("Wavy edges (Poisson) options");
+                    // Size and basic geometry
+                    regen_needed |= ui.add(egui::Slider::new(&mut self.wavy_opts.side_x, 0.2..=50.0).text("size X")).changed();
+                    regen_needed |= ui.add(egui::Slider::new(&mut self.wavy_opts.side_y, 0.2..=50.0).text("size Y")).changed();
+                    regen_needed |= ui.add(egui::Slider::new(&mut self.wavy_opts.side_z, 0.05..=50.0).text("size Z")).changed();
+                    regen_needed |= ui.add(egui::Slider::new(&mut self.wavy_opts.layer_height, 0.01..=0.3).text("layer height")).changed();
+                    regen_needed |= ui.add(egui::Slider::new(&mut self.wavy_opts.line_radius, 0.001..=0.5).text("line radius")).changed();
+
+                    // Poisson parameters
+                    let mut dens = self.wavy_opts.density;
+                    let changed = ui.add(egui::Slider::new(&mut dens, 0.01..=400.0).logarithmic(true).text("density (lines/unit)")).changed();
+                    if changed { self.wavy_opts.density = dens; regen_needed = true; }
+                    let mut seed_u64 = self.wavy_opts.seed;
+                    if ui.add(egui::DragValue::new(&mut seed_u64).speed(1.0).clamp_range(0..=u64::MAX).prefix("seed ")).changed() {
+                        self.wavy_opts.seed = seed_u64; regen_needed = true;
+                    }
+
+                    ui.separator();
+                    ui.label("Sinusoidal edge parameters");
+                    regen_needed |= ui.add(egui::Slider::new(&mut self.wavy_opts.amplitude, 0.0..=50.0).text("amplitude (mm)")).changed();
+                    // frequencies in cycles per unit along X and Y
+                    regen_needed |= ui.add(egui::Slider::new(&mut self.wavy_opts.freq_x_cyc_per_unit, 0.0..=50.0).logarithmic(true).text("freq X (cycles/mm)")).changed();
+                    regen_needed |= ui.add(egui::Slider::new(&mut self.wavy_opts.freq_y_cyc_per_unit, 0.0..=50.0).logarithmic(true).text("freq Y (cycles/mm)")).changed();
+                    regen_needed |= ui.add(egui::Slider::new(&mut self.wavy_opts.vert_phase_cyc_per_unit, -2.0..=2.0).text("vertical phase (turns/mm)")).changed();
+                    let mut spp = self.wavy_opts.samples_per_cycle;
+                    if ui.add(egui::Slider::new(&mut spp, 8.0..=128.0).text("samples per cycle")).changed() { self.wavy_opts.samples_per_cycle = spp; regen_needed = true; }
+
+                    ui.separator();
+                    ui.collapsing("Top/Bottom face fill", |ui| {
+                        let mut any_changed = false;
+                        ui.horizontal(|ui| {
+                            any_changed |= ui.checkbox(&mut self.wavy_opts.perimeter_bottom, "Bottom (-Z)").changed();
+                            any_changed |= ui.checkbox(&mut self.wavy_opts.perimeter_top, "Top (+Z)").changed();
+                        });
+                        ui.label("Solid layers are filled with sinusoidal stripes matching edge params.");
+                        let max_spacing = self.wavy_opts.side_x.max(self.wavy_opts.side_y).max(0.001);
+                        let mut spacing = self.wavy_opts.face_fill_spacing;
+                        let ch = ui.add(egui::Slider::new(&mut spacing, 0.001..=max_spacing).logarithmic(true).text("stripe spacing")).changed();
+                        if ch { self.wavy_opts.face_fill_spacing = spacing; any_changed = true; }
+                        let mut overlap = self.wavy_opts.face_overlap;
+                        let max_ol = 0.25 * self.wavy_opts.side_x.max(self.wavy_opts.side_y);
+                        let ch2 = ui.add(egui::Slider::new(&mut overlap, 0.0..=max_ol).text("overlap")).changed();
+                        if ch2 { self.wavy_opts.face_overlap = overlap; any_changed = true; }
+                        if any_changed { regen_needed = true; }
+                    });
+
+                    ui.separator();
+                    ui.small("Side faces alternate automatically (±X omitted on X-line layers, ±Y omitted on Y-line layers). Infill lines clip to previous layer's edges ±overlap. Straight infill uses a keepout margin equal to the amplitude to avoid intersecting the wavy border. On solid bottom/top layers, orthogonal borders are omitted; those layers consist only of sinusoidal stripes.");
+                }
             }
 
             if regen_needed {
@@ -1072,6 +1136,15 @@ impl App {
             ui.separator();
             ui.collapsing("G-code Settings", |ui| {
                 let s = &mut self.gcode_settings;
+                ui.horizontal(|ui| {
+                    ui.label("G-code flavor");
+                    egui::ComboBox::from_id_source("gcode_flavor_combo")
+                        .selected_text(match s.flavor { GcodeFlavor::Klipper => "Klipper", GcodeFlavor::Marlin => "Marlin" })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut s.flavor, GcodeFlavor::Klipper, "Klipper");
+                            ui.selectable_value(&mut s.flavor, GcodeFlavor::Marlin, "Marlin");
+                        });
+                });
                 ui.horizontal(|ui| {
                     ui.label("Scene scale (mm per unit)");
                     ui.add(egui::DragValue::new(&mut s.mm_per_unit).speed(1.0).clamp_range(0.01..=10000.0));
@@ -1134,25 +1207,29 @@ impl App {
                 });
 
                 ui.separator();
-                ui.checkbox(&mut s.klipper_use_macros, "Use Klipper macros (start/end)");
-                if s.klipper_use_macros {
-                    ui.horizontal(|ui| {
-                        ui.label("Start macro");
-                        ui.add(egui::TextEdit::singleline(&mut s.klipper_start_macro).desired_width(140.0));
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("End macro");
-                        ui.add(egui::TextEdit::singleline(&mut s.klipper_end_macro).desired_width(140.0));
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Bed param key");
-                        ui.add(egui::TextEdit::singleline(&mut s.klipper_bed_param).desired_width(120.0));
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Hotend param key");
-                        ui.add(egui::TextEdit::singleline(&mut s.klipper_hotend_param).desired_width(120.0));
-                    });
-                    ui.small("Example: PRINT_START BED=85 HOTEND0=250 — make sure names match your macros.");
+                if s.flavor == GcodeFlavor::Klipper {
+                    ui.checkbox(&mut s.klipper_use_macros, "Use Klipper macros (start/end)");
+                    if s.klipper_use_macros {
+                        ui.horizontal(|ui| {
+                            ui.label("Start macro");
+                            ui.add(egui::TextEdit::singleline(&mut s.klipper_start_macro).desired_width(140.0));
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("End macro");
+                            ui.add(egui::TextEdit::singleline(&mut s.klipper_end_macro).desired_width(140.0));
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Bed param key");
+                            ui.add(egui::TextEdit::singleline(&mut s.klipper_bed_param).desired_width(120.0));
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Hotend param key");
+                            ui.add(egui::TextEdit::singleline(&mut s.klipper_hotend_param).desired_width(120.0));
+                        });
+                        ui.small("Example: PRINT_START BED=85 HOTEND0=250 — make sure names match your macros.");
+                    }
+                } else {
+                    ui.small("Marlin: start/end are emitted inline (no firmware macros).");
                 }
 
                 ui.separator();
@@ -1162,6 +1239,9 @@ impl App {
                         ui.horizontal(|ui| {
                             ui.checkbox(&mut s.use_firmware_retract, "Use firmware retract (G10/G11)");
                         });
+                        if s.use_firmware_retract && s.flavor == GcodeFlavor::Marlin {
+                            ui.small("Requires Marlin FWRETRACT to be enabled; otherwise disable and use E-based retract.");
+                        }
                         if !s.use_firmware_retract {
                             ui.horizontal(|ui| {
                                 ui.label("Retract (mm)");
@@ -1223,6 +1303,15 @@ impl App {
                         GeneratorKind::Gyroid => generate_gyroid_cube_with(&self.gyroid_opts),
                         GeneratorKind::HollowCube => generate_hollow_cube_with(&self.hollow_opts),
                         GeneratorKind::RandomLines => generate_random_lines_cube_with(&self.random_opts),
+                        GeneratorKind::WavyPoisson => {
+                            // Interpret frequencies as cycles per mm: convert to cycles per scene unit
+                            let mut w = self.wavy_opts.clone();
+                            let mmu = self.gcode_settings.mm_per_unit.max(1e-6);
+                            w.freq_x_cyc_per_unit *= mmu;
+                            w.freq_y_cyc_per_unit *= mmu;
+                            w.vert_phase_cyc_per_unit *= mmu;
+                            generate_wavy_poisson_cube_with(&w)
+                        }
                     };
                     let g = path.to_gcode(&self.gcode_settings);
 
@@ -1329,6 +1418,8 @@ impl App {
         let gyroid_opts = self.gyroid_opts.clone();
         let hollow_opts = self.hollow_opts.clone();
         let random_opts = self.random_opts.clone();
+        let wavy_opts = self.wavy_opts.clone();
+        let mmu_current = self.gcode_settings.mm_per_unit.max(1e-6);
         let tx = self.regen_tx.clone();
 
         #[cfg(not(target_arch = "wasm32"))]
@@ -1343,6 +1434,15 @@ impl App {
                     GeneratorKind::Gyroid => generate_gyroid_cube_with(&gyroid_opts),
                     GeneratorKind::HollowCube => generate_hollow_cube_with(&hollow_opts),
                     GeneratorKind::RandomLines => generate_random_lines_cube_with(&random_opts),
+                    GeneratorKind::WavyPoisson => {
+                        let mut w = wavy_opts.clone();
+                        // Convert UI units to scene units
+                        w.amplitude = w.amplitude / mmu_current;          // mm -> units
+                        w.freq_x_cyc_per_unit *= mmu_current;             // cycles/mm -> cycles/unit
+                        w.freq_y_cyc_per_unit *= mmu_current;
+                        w.vert_phase_cyc_per_unit *= mmu_current;         // turns/mm -> turns/unit
+                        generate_wavy_poisson_cube_with(&w)
+                    }
                 };
                 let splines = path.generate_splines();
                 if flag.load(Ordering::Relaxed) { return; }
@@ -1390,6 +1490,15 @@ impl App {
                 GeneratorKind::Gyroid => generate_gyroid_cube_with(&gyroid_opts),
                 GeneratorKind::HollowCube => generate_hollow_cube_with(&hollow_opts),
                 GeneratorKind::RandomLines => generate_random_lines_cube_with(&random_opts),
+                GeneratorKind::WavyPoisson => {
+                    let mut w = wavy_opts.clone();
+                    let mmu = mmu_current;
+                    w.amplitude = w.amplitude / mmu;
+                    w.freq_x_cyc_per_unit *= mmu;
+                    w.freq_y_cyc_per_unit *= mmu;
+                    w.vert_phase_cyc_per_unit *= mmu;
+                    generate_wavy_poisson_cube_with(&w)
+                }
             };
             let splines = path.generate_splines();
             let _ = tx.send(RegenResult { id, splines });
@@ -1410,6 +1519,14 @@ impl App {
             GeneratorKind::Gyroid => generate_gyroid_cube_with(&self.gyroid_opts),
             GeneratorKind::HollowCube => generate_hollow_cube_with(&self.hollow_opts),
             GeneratorKind::RandomLines => generate_random_lines_cube_with(&self.random_opts),
+            GeneratorKind::WavyPoisson => {
+                let mut w = self.wavy_opts.clone();
+                let mmu = self.gcode_settings.mm_per_unit.max(1e-6);
+                w.freq_x_cyc_per_unit *= mmu;
+                w.freq_y_cyc_per_unit *= mmu;
+                w.vert_phase_cyc_per_unit *= mmu;
+                generate_wavy_poisson_cube_with(&w)
+            }
         };
         let splines = path.generate_splines();
         self.apply_splines(splines);

@@ -212,7 +212,7 @@ impl FDMPath {
         let x_off = settings.x_offset_mm;
         let y_off = settings.y_offset_mm;
 
-        // Emit EXCLUDE_OBJECT_DEFINE with a padded bounding box if geometry exists
+        // Emit EXCLUDE_OBJECT_DEFINE with a padded bounding box if geometry exists (Klipper only)
         let mut min_x = f32::INFINITY;
         let mut min_y = f32::INFINITY;
         let mut max_x = f32::NEG_INFINITY;
@@ -229,7 +229,8 @@ impl FDMPath {
                 }
             }
         }
-        if min_x.is_finite() && min_y.is_finite() && max_x.is_finite() && max_y.is_finite() {
+        let is_klipper = settings.flavor == GcodeFlavor::Klipper;
+        if is_klipper && min_x.is_finite() && min_y.is_finite() && max_x.is_finite() && max_y.is_finite() {
             let padding = 0.5 * settings.line_width_mm + 2.0; // bead half-width + safety
             let x0 = (min_x - padding) as f64;
             let y0 = (min_y - padding) as f64;
@@ -244,7 +245,7 @@ impl FDMPath {
             ));
         }
         // Start sequence
-        if settings.klipper_use_macros {
+        if is_klipper && settings.klipper_use_macros {
             // Fan off to start
             out.push_str("M107\n");
             // Invoke Klipper start macro with temps as parameters if provided
@@ -427,8 +428,8 @@ impl FDMPath {
             for (ord_idx, (pi, rev)) in order.into_iter().enumerate() {
                 let pl = &layer.polylines[pi];
                 if pl.points.len() < 2 { continue; }
-                // Emit EXCLUDE_OBJECT_START once, before the first toolpath of the object
-                if !exclude_started {
+                // Emit EXCLUDE_OBJECT_START once, before the first toolpath of the object (Klipper only)
+                if is_klipper && !exclude_started {
                     out.push_str(&format!("EXCLUDE_OBJECT_START NAME={}\n", exclude_name));
                     exclude_started = true;
                 }
@@ -526,11 +527,11 @@ impl FDMPath {
         }
 
         // Footer
-        if exclude_started {
+        if is_klipper && exclude_started {
             out.push_str(&format!("EXCLUDE_OBJECT_END NAME={}\n", exclude_name));
         }
         out.push_str("\n; End of print\n");
-        if settings.klipper_use_macros {
+        if is_klipper && settings.klipper_use_macros {
             out.push_str("M107 ; fan off\n");
             let end_name = settings.klipper_end_macro.trim();
             if !end_name.is_empty() {
@@ -618,9 +619,18 @@ impl Camera {
 
 // ---------- G-code settings (UX-exposed) ----------
 
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub enum GcodeFlavor {
+    #[serde(rename = "klipper")] Klipper,
+    #[serde(rename = "marlin")] Marlin,
+}
+
+impl Default for GcodeFlavor { fn default() -> Self { GcodeFlavor::Klipper } }
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct GcodeSettings {
+    pub flavor: GcodeFlavor,
     pub mm_per_unit: f32,          // world-space unit to millimeters scale
     pub line_width_mm: f32,        // extrusion line width used for volumetric calc
     pub layer_height_mm: f32,      // layer height used for volumetric calc
@@ -658,6 +668,7 @@ pub struct GcodeSettings {
 impl Default for GcodeSettings {
     fn default() -> Self {
         Self {
+            flavor: GcodeFlavor::Klipper,
             mm_per_unit: 100.0,      // 1.0 scene unit = 100 mm
             line_width_mm: 0.42,
             layer_height_mm: 0.20,
