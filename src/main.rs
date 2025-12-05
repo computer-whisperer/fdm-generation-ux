@@ -1632,7 +1632,7 @@ impl App {
             }); // end ScrollArea
         }); // end SidePanel
 
-        // Overlay: axis compass in the bottom-left corner
+        // Overlay: axis compass in the bottom-right corner
         self.draw_axis_compass();
 
         // Confirmation modal (all targets): warn about DRC issues before exporting
@@ -1923,8 +1923,8 @@ impl App {
         let size = 80.0f32; // box size for the compass
         let radius = 26.0f32; // arrow length
 
-        // Center position in pixels (bottom-left corner area)
-        let center = egui::pos2(screen.left() + margin + 0.5 * size, screen.bottom() - margin - 0.5 * size);
+        // Center position in pixels (bottom-right corner area)
+        let center = egui::pos2(screen.right() - margin - 0.5 * size, screen.bottom() - margin - 0.5 * size);
 
         // Background circle for readability
         let bg_color = egui::Color32::from_rgba_unmultiplied(0, 0, 0, 64);
@@ -2013,6 +2013,8 @@ impl App {
                     #[cfg(not(target_arch = "wasm32"))]
                     {
                         let path = msg.path;
+                        // Recentering: pivot camera around scene bounds center when new geometry arrives
+                        if let Some(center) = path.center_mm() { self.camera.target = center; }
                         self.current_path = Some(path);
                         self.recompute_drc();
                         self.apply_gpu_splines(msg.gpu_splines, msg.layer_max_available);
@@ -2020,6 +2022,7 @@ impl App {
                     #[cfg(target_arch = "wasm32")]
                     {
                         let path = msg.path;
+                        if let Some(center) = path.center_mm() { self.camera.target = center; }
                         self.current_path = Some(path);
                         self.recompute_drc();
                         self.apply_splines(msg.splines);

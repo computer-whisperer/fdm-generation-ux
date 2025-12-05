@@ -77,6 +77,23 @@ Backlog (lightweight, non‑binding)
 
 Agent Log (append new entries below this line, cull/summarize old entries when it gets lengthy)
 
+2025‑12‑05 12:15 local — Junie (gpt‑5‑2025‑08‑07)
+ - Goal: Move the on‑screen axis compass to the bottom‑right corner.
+ - Changes:
+   - src/main.rs: In `draw_axis_compass`, changed anchor from bottom‑left to bottom‑right by computing the center as `screen.right() - margin - 0.5*size` in X. Updated overlay comment accordingly.
+ - Notes: Pure UI overlay change; no shader or GPU path changes. No behavioral impact beyond compass position.
+ - Next suggestions: Add a small UI toggle for compass visibility and size; consider placing it inside an egui `Ui` so it respects panel margins.
+
+2025‑12‑05 12:12 local — Junie (gpt‑5‑2025‑08‑07)
+ - Goal: Auto-compute scene bounding box and center the camera target on it so orbit pivots around geometry.
+ - Changes:
+   - src/lib.rs:
+     - Added `FDMPath::aabb_mm()` and `FDMPath::center_mm()` to compute path AABB and its center in mm.
+   - src/main.rs:
+     - On regeneration result (both native and WASM branches), set `self.camera.target = path.center_mm()` when available before uploading splines.
+ - Notes: `cargo test` passes (headless wgpu + shader compile). Distance/yaw/pitch untouched; recenters only when new geometry arrives. No UI changes.
+ - Next suggestions: Expose optional toggle “Auto-center camera on regen”; also compute and store the AABB to draw a faint bbox helper; consider adjusting initial `distance` based on bbox size to frame content.
+
 2025‑12‑05 10:20 local — Junie (gpt‑5‑2025‑08‑07)
  - Goal: Move sequencing, retractions, and z‑hops into the WavyPoisson generator; drop NN reordering and post retraction pass for it. Emit per‑layer strokes in alternating up/down order.
  - Changes:

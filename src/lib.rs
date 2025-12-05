@@ -218,6 +218,57 @@ pub struct FDMPath {
 }
 
 impl FDMPath {
+    /// Compute the axis-aligned bounding box of all path endpoints in scene units (mm).
+    /// Returns None if the path is empty.
+    pub fn aabb_mm(&self) -> Option<([f32; 3], [f32; 3])> {
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut min_z = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        let mut max_z = f32::NEG_INFINITY;
+
+        let mut any = false;
+        for layer in &self.layers {
+            for op in &layer.operations {
+                match op {
+                    FDMOperation::Travel { to } => {
+                        let x = to.x.get::<millimeter>();
+                        let y = to.y.get::<millimeter>();
+                        let z = to.z.get::<millimeter>();
+                        min_x = min_x.min(x); max_x = max_x.max(x);
+                        min_y = min_y.min(y); max_y = max_y.max(y);
+                        min_z = min_z.min(z); max_z = max_z.max(z);
+                        any = true;
+                    }
+                    FDMOperation::ExtrudeLinear { from, to, .. } => {
+                        let fx = from.x.get::<millimeter>();
+                        let fy = from.y.get::<millimeter>();
+                        let fz = from.z.get::<millimeter>();
+                        let tx = to.x.get::<millimeter>();
+                        let ty = to.y.get::<millimeter>();
+                        let tz = to.z.get::<millimeter>();
+                        min_x = min_x.min(fx.min(tx)); max_x = max_x.max(fx.max(tx));
+                        min_y = min_y.min(fy.min(ty)); max_y = max_y.max(fy.max(ty));
+                        min_z = min_z.min(fz.min(tz)); max_z = max_z.max(fz.max(tz));
+                        any = true;
+                    }
+                    FDMOperation::Dwell { .. } | FDMOperation::Retract { .. } | FDMOperation::Unretract { .. } => {}
+                }
+            }
+        }
+        if any { Some(([min_x, min_y, min_z], [max_x, max_y, max_z])) } else { None }
+    }
+
+    /// Center point of the path's AABB (in mm). Returns None if empty.
+    pub fn center_mm(&self) -> Option<Vec3> {
+        self.aabb_mm().map(|(minv, maxv)| {
+            let cx = 0.5 * (minv[0] + maxv[0]);
+            let cy = 0.5 * (minv[1] + maxv[1]);
+            let cz = 0.5 * (minv[2] + maxv[2]);
+            Vec3::new(cx, cy, cz)
+        })
+    }
     /// Greedy nearest-neighbor reordering per layer for simple path groups.
     ///
     /// Operates only on layers that contain sequences of `Travel` followed by one or
