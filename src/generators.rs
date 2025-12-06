@@ -795,6 +795,17 @@ pub fn generate_random_lines_cube(
 
 // ---------------------- Wavy Edges (Poisson) Cube ----------------------
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WavySamplingMode {
+    /// Classic Poisson process along the injection axis using exponential gaps.
+    Poisson,
+    /// Fixed number of members per mm in the injection window. For a window of
+    /// length L, places round(n_per_mm * L) members uniformly at random.
+    FixedCountPerMm,
+}
+
+impl Default for WavySamplingMode { fn default() -> Self { WavySamplingMode::Poisson } }
+
 #[derive(Clone, Debug)]
 pub struct WavyPoissonOptions {
     pub side_x: Length,
@@ -806,6 +817,13 @@ pub struct WavyPoissonOptions {
     pub density: f32,
     /// Deterministic seed for RNG.
     pub seed: u64,
+    /// When false, do not generate sinusoidal side perimeters; infill will still be
+    /// generated (straight or wavy inner depending on `wavy_inner_lines`).
+    pub enable_sinusoidal_perimeters: bool,
+    /// Infill sampling mode: Poisson (rate) or FixedCountPerMm (budget).
+    pub sampling_mode: WavySamplingMode,
+    /// For `FixedCountPerMm`, number of infill members per mm within the allowed window.
+    pub fixed_members_per_mm: f32,
 
     /// Sinusoid amplitude (mm) orthogonal to each edge.
     pub amplitude: Length,
@@ -857,6 +875,9 @@ impl Default for WavyPoissonOptions {
             line_width: Length::new::<millimeter>(0.20),
             density: 0.02,
             seed: 1,
+            enable_sinusoidal_perimeters: true,
+            sampling_mode: WavySamplingMode::Poisson,
+            fixed_members_per_mm: 0.5,
             amplitude: Length::new::<millimeter>(0.3),
             freq_x_cyc_per_unit: 0.5, // cycles per unit along X edges
             freq_y_cyc_per_unit: 0.5, // cycles per unit along Y edges
@@ -945,107 +966,212 @@ pub fn generate_wavy_poisson_cube_with(o: &WavyPoissonOptions) -> FDMPath {
         let mut side_perimeter_polys: Vec<Polyline> = Vec::new();
         let mut face_fill_polys: Vec<Polyline> = Vec::new();
 
-        // ---------- Infill via Poisson, clipped to previous layer's edges ----------
+        // ---------- Infill, sampling mode selectable; straight lines clip to previous layer edges ----------
         let skip_infill_here = (is_bottom_layer && o.perimeter_bottom) || (is_top_layer && o.perimeter_top);
         if !skip_infill_here {
-            // Random line positions along orthogonal axis
-            let lambda = o.density.max(0.0);
-            if lambda > 0.0 {
-                let orient_flag = (li as u64) & 1;
-                let seed = o.seed ^ (li as u64).wrapping_mul(0xA0761D6478BD642F) ^ (orient_flag.wrapping_mul(0xE7037ED1A0B428DB));
-                let mut rng = SplitMix64::new(seed);
-                let exp_gap = |rng: &mut SplitMix64, rate: f32| -> f32 {
-                    let mut u = rng.next_f32();
-                    if u <= 0.0 { u = 1e-7; }
-                    if u >= 1.0 { u = 1.0 - 1e-7; }
-                    -u.ln() / rate
-                };
+            // Helper to compute injection window and previous-layer clipping
+            let z_prev = if li > 0 { (li as f32 - 1.0) * layer_h } else { z };
+            let phase_turns_prev = o.vert_phase_cyc_per_unit * z_prev;
+            let orient_flag = (li as u64) & 1;
+            let base_seed = o.seed ^ (li as u64).wrapping_mul(0xA0761D6478BD642F) ^ (orient_flag.wrapping_mul(0xE7037ED1A0B428DB));
 
-                // Previous layer Z and phases for edge functions used to clip
-                let z_prev = if li > 0 { (li as f32 - 1.0) * layer_h } else { z };
-                let phase_turns_prev = o.vert_phase_cyc_per_unit * z_prev;
-
-                if is_x_line_layer {
-                    // X-spanning lines, random Y positions with keepout from wavy bottom/top
-                    let mut keepout = if o.wavy_inner_lines { 0.0 } else { amplitude.abs() };
-                    let half_extent = 0.5 * (max_y - min_y).max(0.0);
-                    if keepout > half_extent { keepout = half_extent; }
-                    let inj_min = (min_y + keepout).min(max_y);
-                    let inj_max = (max_y - keepout).max(min_y);
-                    if inj_min + 1e-6 <= inj_max {
-                        let mut y = inj_min + exp_gap(&mut rng, lambda);
-                        while y <= inj_max + 1e-6 {
-                            if o.wavy_inner_lines {
-                                // Generate a wavy inner line y(x) with same frequency/phase as the perimeters
-                                let cycles_x = o.freq_x_cyc_per_unit * (max_x - min_x);
-                                let n = samples_for_cycles(cycles_x, o.samples_per_cycle);
-                                let x0 = min_x - if extend_x { side_overlap } else { 0.0 };
-                                let x1 = max_x + if extend_x { side_overlap } else { 0.0 };
-                                let mut pts = Vec::with_capacity(n);
-                                for i in 0..n {
-                                    let t = i as f32 / (n - 1).max(1) as f32;
-                                    let x = x0 + t * (x1 - x0);
-                                    let arg = two_pi * (o.freq_x_cyc_per_unit * x + phase_turns_z);
-                                    let yw = y + amp * arg.sin();
-                                    pts.push(Vec3::new(x, yw, z));
+            if is_x_line_layer {
+                // X-spanning lines; sample Y positions
+                let mut keepout = if o.wavy_inner_lines { 0.0 } else { if o.enable_sinusoidal_perimeters { amplitude.abs() } else { 0.0 } };
+                let half_extent = 0.5 * (max_y - min_y).max(0.0);
+                if keepout > half_extent { keepout = half_extent; }
+                let inj_min = (min_y + keepout).min(max_y);
+                let inj_max = (max_y - keepout).max(min_y);
+                if inj_min + 1e-6 <= inj_max {
+                    match o.sampling_mode {
+                        WavySamplingMode::Poisson => {
+                            let lambda = o.density.max(0.0);
+                            if lambda > 0.0 {
+                                let mut rng = SplitMix64::new(base_seed);
+                                let exp_gap = |rng: &mut SplitMix64, rate: f32| -> f32 {
+                                    let mut u = rng.next_f32();
+                                    if u <= 0.0 { u = 1e-7; }
+                                    if u >= 1.0 { u = 1.0 - 1e-7; }
+                                    -u.ln() / rate
+                                };
+                                let mut y = inj_min + exp_gap(&mut rng, lambda);
+                                while y <= inj_max + 1e-6 {
+                                    if o.wavy_inner_lines {
+                                        let cycles_x = o.freq_x_cyc_per_unit * (max_x - min_x);
+                                        let n = samples_for_cycles(cycles_x, o.samples_per_cycle);
+                                        let x0 = min_x - if extend_x { side_overlap } else { 0.0 };
+                                        let x1 = max_x + if extend_x { side_overlap } else { 0.0 };
+                                        let mut pts = Vec::with_capacity(n);
+                                        for i in 0..n {
+                                            let t = i as f32 / (n - 1).max(1) as f32;
+                                            let x = x0 + t * (x1 - x0);
+                                            let arg = two_pi * (o.freq_x_cyc_per_unit * x + phase_turns_z);
+                                            let yw = y + amp * arg.sin();
+                                            pts.push(Vec3::new(x, yw, z));
+                                        }
+                                        infill_polys.push(Polyline { points: pts, radius: line_r });
+                                    } else {
+                                        // Previous bounds: wavy if perimeters enabled, else straight edges
+                                        let (mut x0, mut x1) = if o.enable_sinusoidal_perimeters && li > 0 {
+                                            let arg = two_pi * (o.freq_y_cyc_per_unit * y + phase_turns_prev);
+                                            let x_left = min_x + amplitude * (arg).sin();
+                                            let x_right = max_x + amplitude * (arg).sin();
+                                            (x_left - side_overlap, x_right + side_overlap)
+                                        } else {
+                                            (if extend_x { min_x - side_overlap } else { min_x },
+                                             if extend_x { max_x + side_overlap } else { max_x })
+                                        };
+                                        // li==0 already covered by straight bounds above
+                                        infill_polys.push(Polyline { points: vec![Vec3::new(x0, y, z), Vec3::new(x1, y, z)], radius: line_r });
+                                    }
+                                    // Next
+                                    let mut rng2 = SplitMix64::new(rng.next_u64());
+                                    let gap = {
+                                        let mut u = rng2.next_f32();
+                                        if u <= 0.0 { u = 1e-7; }
+                                        if u >= 1.0 { u = 1.0 - 1e-7; }
+                                        -u.ln() / lambda
+                                    };
+                                    y += gap;
                                 }
-                                infill_polys.push(Polyline { points: pts, radius: line_r });
-                            } else {
-                                // Compute bounds from previous layer's left/right edges at this y (unified phase)
-                                let arg = two_pi * (o.freq_y_cyc_per_unit * y + phase_turns_prev);
-                                let x_left = min_x + amplitude * (arg).sin();
-                                let x_right = max_x + amplitude * (arg).sin();
-                                let mut x0 = x_left - side_overlap;
-                                let mut x1 = x_right + side_overlap;
-                                if li == 0 {
-                                    // No previous layer: fall back to straight extents
-                                    x0 = if extend_x { min_x - side_overlap } else { min_x };
-                                    x1 = if extend_x { max_x + side_overlap } else { max_x };
-                                }
-                                infill_polys.push(Polyline { points: vec![Vec3::new(x0, y, z), Vec3::new(x1, y, z)], radius: line_r });
                             }
-                            y += exp_gap(&mut rng, lambda);
+                        }
+                        WavySamplingMode::FixedCountPerMm => {
+                            let n_per_mm = o.fixed_members_per_mm.max(0.0);
+                            let len = (inj_max - inj_min).max(0.0);
+                            let k = (n_per_mm * len).round() as usize;
+                            if k > 0 {
+                                let mut rng = SplitMix64::new(base_seed ^ 0x9E3779B97F4A7C15);
+                                let mut ys: Vec<f32> = (0..k).map(|_| inj_min + rng.next_f32() * (inj_max - inj_min)).collect();
+                                ys.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                                for &y in &ys {
+                                    if o.wavy_inner_lines {
+                                        let cycles_x = o.freq_x_cyc_per_unit * (max_x - min_x);
+                                        let n = samples_for_cycles(cycles_x, o.samples_per_cycle);
+                                        let x0 = min_x - if extend_x { side_overlap } else { 0.0 };
+                                        let x1 = max_x + if extend_x { side_overlap } else { 0.0 };
+                                        let mut pts = Vec::with_capacity(n);
+                                        for i in 0..n {
+                                            let t = i as f32 / (n - 1).max(1) as f32;
+                                            let x = x0 + t * (x1 - x0);
+                                            let arg = two_pi * (o.freq_x_cyc_per_unit * x + phase_turns_z);
+                                            let yw = y + amp * arg.sin();
+                                            pts.push(Vec3::new(x, yw, z));
+                                        }
+                                        infill_polys.push(Polyline { points: pts, radius: line_r });
+                                    } else {
+                                        let (x0, x1) = if o.enable_sinusoidal_perimeters && li > 0 {
+                                            let arg = two_pi * (o.freq_y_cyc_per_unit * y + phase_turns_prev);
+                                            let x_left = min_x + amplitude * (arg).sin();
+                                            let x_right = max_x + amplitude * (arg).sin();
+                                            (x_left - side_overlap, x_right + side_overlap)
+                                        } else {
+                                            (if extend_x { min_x - side_overlap } else { min_x },
+                                             if extend_x { max_x + side_overlap } else { max_x })
+                                        };
+                                        infill_polys.push(Polyline { points: vec![Vec3::new(x0, y, z), Vec3::new(x1, y, z)], radius: line_r });
+                                    }
+                                }
+                            }
                         }
                     }
-                } else {
-                    // Y-spanning lines, random X positions with keepout from wavy left/right
-                    let mut keepout = if o.wavy_inner_lines { 0.0 } else { amplitude.abs() };
-                    let half_extent = 0.5 * (max_x - min_x).max(0.0);
-                    if keepout > half_extent { keepout = half_extent; }
-                    let inj_min = (min_x + keepout).min(max_x);
-                    let inj_max = (max_x - keepout).max(min_x);
-                    if inj_min + 1e-6 <= inj_max {
-                        let mut x = inj_min + exp_gap(&mut rng, lambda);
-                        while x <= inj_max + 1e-6 {
-                            if o.wavy_inner_lines {
-                                // Generate a wavy inner line x(y) with same frequency/phase as the perimeters
-                                let cycles_y = o.freq_y_cyc_per_unit * (max_y - min_y);
-                                let n = samples_for_cycles(cycles_y, o.samples_per_cycle);
-                                let y0 = min_y - if extend_y { side_overlap } else { 0.0 };
-                                let y1 = max_y + if extend_y { side_overlap } else { 0.0 };
-                                let mut pts = Vec::with_capacity(n);
-                                for i in 0..n {
-                                    let t = i as f32 / (n - 1).max(1) as f32;
-                                    let y = y0 + t * (y1 - y0);
-                                    let arg = two_pi * (o.freq_y_cyc_per_unit * y + phase_turns_z);
-                                    let xw = x + amp * arg.sin();
-                                    pts.push(Vec3::new(xw, y, z));
+                }
+            } else {
+                // Y-spanning lines; sample X positions
+                let mut keepout = if o.wavy_inner_lines { 0.0 } else { if o.enable_sinusoidal_perimeters { amplitude.abs() } else { 0.0 } };
+                let half_extent = 0.5 * (max_x - min_x).max(0.0);
+                if keepout > half_extent { keepout = half_extent; }
+                let inj_min = (min_x + keepout).min(max_x);
+                let inj_max = (max_x - keepout).max(min_x);
+                if inj_min + 1e-6 <= inj_max {
+                    match o.sampling_mode {
+                        WavySamplingMode::Poisson => {
+                            let lambda = o.density.max(0.0);
+                            if lambda > 0.0 {
+                                let mut rng = SplitMix64::new(base_seed);
+                                let exp_gap = |rng: &mut SplitMix64, rate: f32| -> f32 {
+                                    let mut u = rng.next_f32();
+                                    if u <= 0.0 { u = 1e-7; }
+                                    if u >= 1.0 { u = 1.0 - 1e-7; }
+                                    -u.ln() / rate
+                                };
+                                let mut x = inj_min + exp_gap(&mut rng, lambda);
+                                while x <= inj_max + 1e-6 {
+                                    if o.wavy_inner_lines {
+                                        let cycles_y = o.freq_y_cyc_per_unit * (max_y - min_y);
+                                        let n = samples_for_cycles(cycles_y, o.samples_per_cycle);
+                                        let y0 = min_y - if extend_y { side_overlap } else { 0.0 };
+                                        let y1 = max_y + if extend_y { side_overlap } else { 0.0 };
+                                        let mut pts = Vec::with_capacity(n);
+                                        for i in 0..n {
+                                            let t = i as f32 / (n - 1).max(1) as f32;
+                                            let y = y0 + t * (y1 - y0);
+                                            let arg = two_pi * (o.freq_y_cyc_per_unit * y + phase_turns_z);
+                                            let xw = x + amp * arg.sin();
+                                            pts.push(Vec3::new(xw, y, z));
+                                        }
+                                        infill_polys.push(Polyline { points: pts, radius: line_r });
+                                    } else {
+                                        let (mut y0, mut y1) = if o.enable_sinusoidal_perimeters && li > 0 {
+                                            let arg = two_pi * (o.freq_x_cyc_per_unit * x + phase_turns_prev);
+                                            let y_bottom = min_y + amplitude * (arg).sin();
+                                            let y_top = max_y + amplitude * (arg).sin();
+                                            (y_bottom - side_overlap, y_top + side_overlap)
+                                        } else {
+                                            (if extend_y { min_y - side_overlap } else { min_y },
+                                             if extend_y { max_y + side_overlap } else { max_y })
+                                        };
+                                        infill_polys.push(Polyline { points: vec![Vec3::new(x, y0, z), Vec3::new(x, y1, z)], radius: line_r });
+                                    }
+                                    // Next
+                                    let mut rng2 = SplitMix64::new(rng.next_u64());
+                                    let gap = {
+                                        let mut u = rng2.next_f32();
+                                        if u <= 0.0 { u = 1e-7; }
+                                        if u >= 1.0 { u = 1.0 - 1e-7; }
+                                        -u.ln() / lambda
+                                    };
+                                    x += gap;
                                 }
-                                infill_polys.push(Polyline { points: pts, radius: line_r });
-                            } else {
-                                // Bounds from previous layer's bottom/top edges at this x (unified phase)
-                                let arg = two_pi * (o.freq_x_cyc_per_unit * x + phase_turns_prev);
-                                let y_bottom = min_y + amplitude * (arg).sin();
-                                let y_top = max_y + amplitude * (arg).sin();
-                                let mut y0 = y_bottom - side_overlap;
-                                let mut y1 = y_top + side_overlap;
-                                if li == 0 {
-                                    y0 = if extend_y { min_y - side_overlap } else { min_y };
-                                    y1 = if extend_y { max_y + side_overlap } else { max_y };
-                                }
-                                infill_polys.push(Polyline { points: vec![Vec3::new(x, y0, z), Vec3::new(x, y1, z)], radius: line_r });
                             }
-                            x += exp_gap(&mut rng, lambda);
+                        }
+                        WavySamplingMode::FixedCountPerMm => {
+                            let n_per_mm = o.fixed_members_per_mm.max(0.0);
+                            let len = (inj_max - inj_min).max(0.0);
+                            let k = (n_per_mm * len).round() as usize;
+                            if k > 0 {
+                                let mut rng = SplitMix64::new(base_seed ^ 0xD1B54A32D192ED03);
+                                let mut xs: Vec<f32> = (0..k).map(|_| inj_min + rng.next_f32() * (inj_max - inj_min)).collect();
+                                xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                                for &x in &xs {
+                                    if o.wavy_inner_lines {
+                                        let cycles_y = o.freq_y_cyc_per_unit * (max_y - min_y);
+                                        let n = samples_for_cycles(cycles_y, o.samples_per_cycle);
+                                        let y0 = min_y - if extend_y { side_overlap } else { 0.0 };
+                                        let y1 = max_y + if extend_y { side_overlap } else { 0.0 };
+                                        let mut pts = Vec::with_capacity(n);
+                                        for i in 0..n {
+                                            let t = i as f32 / (n - 1).max(1) as f32;
+                                            let y = y0 + t * (y1 - y0);
+                                            let arg = two_pi * (o.freq_y_cyc_per_unit * y + phase_turns_z);
+                                            let xw = x + amp * arg.sin();
+                                            pts.push(Vec3::new(xw, y, z));
+                                        }
+                                        infill_polys.push(Polyline { points: pts, radius: line_r });
+                                    } else {
+                                        let (y0, y1) = if o.enable_sinusoidal_perimeters && li > 0 {
+                                            let arg = two_pi * (o.freq_x_cyc_per_unit * x + phase_turns_prev);
+                                            let y_bottom = min_y + amplitude * (arg).sin();
+                                            let y_top = max_y + amplitude * (arg).sin();
+                                            (y_bottom - side_overlap, y_top + side_overlap)
+                                        } else {
+                                            (if extend_y { min_y - side_overlap } else { min_y },
+                                             if extend_y { max_y + side_overlap } else { max_y })
+                                        };
+                                        infill_polys.push(Polyline { points: vec![Vec3::new(x, y0, z), Vec3::new(x, y1, z)], radius: line_r });
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1057,7 +1183,7 @@ pub fn generate_wavy_poisson_cube_with(o: &WavyPoissonOptions) -> FDMPath {
         // any crossings within that layer; these layers should consist only of
         // the sinusoidal stripes of the solid face fill.
         let omit_side_borders_this_layer = (is_bottom_layer && o.perimeter_bottom) || (is_top_layer && o.perimeter_top);
-        if !omit_side_borders_this_layer {
+        if o.enable_sinusoidal_perimeters && !omit_side_borders_this_layer {
             // bottom/top edges (vary x)
             if is_x_line_layer {
                 // Include bottom and top; omit left/right

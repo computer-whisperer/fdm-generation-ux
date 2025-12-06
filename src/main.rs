@@ -40,6 +40,7 @@ use gcode_mesh::generators::{
     HollowCubeOptions,
     RandomLinesOptions,
     WavyPoissonOptions,
+    WavySamplingMode,
     generate_gyroid_cube_with,
     generate_hollow_cube_with,
     generate_random_lines_cube_with,
@@ -1030,7 +1031,19 @@ impl App {
                                 println!("export: encoded PNG ({} bytes) for {}x{}", png_bytes.len(), w, h);
                                 let b64 = BASE64_STD.encode(&png_bytes);
                                 let wrapped = Self::wrap_base64_lines(&b64, 78);
-                                let blk = format!("; thumbnail begin {}x{} {}\n{}\n; thumbnail end\n", w, h, png_bytes.len(), wrapped);
+                                // Prefix each base64 line with '; ' so printers treat it as a comment.
+                                let commented: String = wrapped
+                                    .lines()
+                                    .map(|line| format!("; {}\n", line))
+                                    .collect();
+                                // Surround the block with ';' lines to match common slicer format.
+                                let blk = format!(
+                                    ";\n; thumbnail begin {}x{} {}\n{}; thumbnail end\n;\n",
+                                    w,
+                                    h,
+                                    png_bytes.len(),
+                                    commented
+                                );
                                 blocks.push(blk);
                             } else {
                                 println!("export: PNG encode failed for {}x{}", w, h);
@@ -1651,14 +1664,49 @@ impl App {
                         }
                     }
 
-                    // Poisson parameters
-                    let mut dens = self.wavy_opts.density;
-                    let changed = ui.add(egui::Slider::new(&mut dens, 0.01..=400.0).logarithmic(true).text("density (lines/mm) ")).changed();
-                    if changed { self.wavy_opts.density = dens; regen_needed = true; }
+                    // Sampling mode and parameters
+                    ui.horizontal(|ui| {
+                        ui.label("Sampling mode");
+                        egui::ComboBox::from_id_source("wavy_sampling_mode")
+                            .selected_text(match self.wavy_opts.sampling_mode { WavySamplingMode::Poisson => "Poisson", WavySamplingMode::FixedCountPerMm => "Fixed count per mm" })
+                            .show_ui(ui, |ui| {
+                                if ui.selectable_label(matches!(self.wavy_opts.sampling_mode, WavySamplingMode::Poisson), "Poisson").clicked() {
+                                    self.wavy_opts.sampling_mode = WavySamplingMode::Poisson; regen_needed = true;
+                                }
+                                if ui.selectable_label(matches!(self.wavy_opts.sampling_mode, WavySamplingMode::FixedCountPerMm), "Fixed count per mm").clicked() {
+                                    self.wavy_opts.sampling_mode = WavySamplingMode::FixedCountPerMm; regen_needed = true;
+                                }
+                            });
+                    });
+                    match self.wavy_opts.sampling_mode {
+                        WavySamplingMode::Poisson => {
+                            let mut dens = self.wavy_opts.density;
+                            if ui.add(egui::Slider::new(&mut dens, 0.01..=400.0).logarithmic(true).text("density (lines/mm)")).changed() {
+                                self.wavy_opts.density = dens; regen_needed = true;
+                            }
+                        }
+                        WavySamplingMode::FixedCountPerMm => {
+                            let mut nmm = self.wavy_opts.fixed_members_per_mm;
+                            if ui.add(egui::Slider::new(&mut nmm, 0.0..=200.0).logarithmic(true).text("members per mm (per layer)")).changed() {
+                                self.wavy_opts.fixed_members_per_mm = nmm; regen_needed = true;
+                            }
+                            ui.small("Places round(n/mm × window length) members uniformly at random in the layer's allowed window.");
+                        }
+                    }
+                    // Seed (deterministic per-layer sampling)
                     let mut seed_u64 = self.wavy_opts.seed;
                     if ui.add(egui::DragValue::new(&mut seed_u64).speed(1.0).clamp_range(0..=u64::MAX).prefix("seed ")).changed() {
                         self.wavy_opts.seed = seed_u64; regen_needed = true;
                     }
+
+                    // Perimeter toggle
+                    ui.separator();
+                    let mut perims_changed = false;
+                    perims_changed |= ui.checkbox(&mut self.wavy_opts.enable_sinusoidal_perimeters, "Sinusoidal perimeters (side faces)").changed();
+                    if !self.wavy_opts.enable_sinusoidal_perimeters {
+                        ui.small("Disables the wavy outer side edges. Solid top/bottom stripes and optional wavy inner lines still use the edge parameters.");
+                    }
+                    if perims_changed { regen_needed = true; }
 
                     ui.separator();
                     ui.label("Sinusoidal edge parameters");

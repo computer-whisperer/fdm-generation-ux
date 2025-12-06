@@ -77,6 +77,36 @@ Backlog (lightweight, non‑binding)
 
 Agent Log (append new entries below this line, cull/summarize old entries when it gets lengthy)
 
+2025‑12‑05 23:25 local — Junie (gpt‑5‑2025‑08‑07)
+ - Goal: Add controls to WavyPoisson generator — perimeter toggle, sampling‑mode dropdown, and a new fixed‑count‑per‑mm infill method that guarantees the same number of infill members per layer.
+ - Changes:
+   - src/generators.rs:
+     - Added `WavySamplingMode` enum with variants `Poisson` and `FixedCountPerMm`.
+     - Extended `WavyPoissonOptions` with `enable_sinusoidal_perimeters` (default true), `sampling_mode` (default Poisson), and `fixed_members_per_mm`.
+     - Updated `generate_wavy_poisson_cube_with`:
+       - Infill sampling now branches on `sampling_mode`:
+         - Poisson: preserves prior exponential‑gap sampling.
+         - FixedCountPerMm: computes k = round(n/mm × window length) and places k uniform random members; deterministic per layer/seed.
+       - When sinusoidal perimeters are disabled, straight inner lines clip to straight bounds instead of previous wavy edges; keepout is zeroed in that case.
+       - Side perimeters are gated by `enable_sinusoidal_perimeters` while keeping bottom/top omission behavior.
+       - Kept wavy inner line option intact.
+   - src/main.rs (WavyPoisson UI):
+     - Added ComboBox “Sampling mode” (Poisson | Fixed count per mm) with context‑specific parameter sliders.
+     - Added checkbox “Sinusoidal perimeters (side faces)”.
+     - Retained seed control; added brief help text.
+ - Notes: `cargo test` passes (wgpu headless + shader). Defaults preserve previous behavior (Poisson + perimeters enabled). Deterministic seeding: per‑layer/axis salt applied.
+ - Next suggestions: Add a unit test to verify fixed‑count mode returns the expected count per layer for simple sizes; expose a toggle to force straight inner lines when perimeters are disabled; consider visual indicators in UI for sampling window length and expected count.
+
+2025‑12‑05 22:00 local — Junie (gpt‑5‑2025‑08‑07)
+ - Goal: Fix G‑code thumbnail embedding format so printers parse files correctly.
+ - Changes:
+   - src/main.rs: In export path, changed thumbnail block emission to match common slicer format:
+     - Each Base64 line is prefixed with `; ` (comment).
+     - Added surrounding comment lines: leading `;` line, `; thumbnail begin WxH <bytes>` header, `; thumbnail end`, and trailing `;` line.
+     - Keeps 78‑char wrapping of Base64 for readability.
+ - Notes: This mirrors examples accepted by Klipper/Mainsail and other viewers. `cargo test` passes.
+ - Next suggestions: Add a small unit test that validates the emitted block header/footers; optionally make wrap width configurable and gate verbose logging behind a debug toggle.
+
 2025‑12‑05 19:45 local — Junie (gpt‑5‑2025‑08‑07)
  - Goal: Off‑screen thumbnail rendering and embedding into G‑code; fix deadlock; improve auto‑framing; add UI and docs.
  - Changes:
