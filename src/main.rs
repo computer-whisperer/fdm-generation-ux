@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use egui::{Context as EguiContext};
-use wgpu::{self, util::DeviceExt};
+use wgpu::{self, util::DeviceExt, TexelCopyBufferInfo, TexelCopyBufferLayout, TexelCopyTextureInfo};
 use egui_wgpu::Renderer as EguiRenderer;
 use egui_winit::State as EguiWinitState;
 use glam::{Mat4, Vec2, Vec3};
@@ -30,6 +30,8 @@ use winit::platform::web::{WindowExtWebSys, WindowAttributesExtWebSys};
 
 // Reuse shared types and shader from the library crate to avoid duplication
 use gcode_mesh::{Camera, Spline, SHADER_WGSL, GcodeSettings, GcodeFlavor, FDMPath};
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use base64::Engine as _;
 use uom::si::f32::{Length, Velocity};
 use uom::si::length::millimeter;
 use uom::si::velocity::meter_per_second;
@@ -160,6 +162,7 @@ struct Renderer3D {
 
     camera_buffer: wgpu::Buffer,
     camera_bind_group: wgpu::BindGroup,
+    camera_bgl: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
     shading_buffer: wgpu::Buffer,
     // Halo pass resources
@@ -379,6 +382,7 @@ impl Renderer3D {
             quad_index_count: quad_indices.len() as u32,
             camera_buffer,
             camera_bind_group,
+            camera_bgl,
             pipeline,
             shading_buffer,
             // Halo
@@ -461,6 +465,216 @@ impl Renderer3D {
             rp.set_vertex_buffer(1, s.instance_buffer.slice(..));
             rp.draw_indexed(0..self.quad_index_count, 0, 0..s.instance_count);
         }
+    }
+
+    // Render the scene into an offscreen RGBA8UnormSrgb texture and return tightly-packed RGBA bytes.
+    fn render_offscreen_rgba(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        view_proj: Mat4,
+        eye: Vec3,
+        clear: [f32; 4],
+        layer_min: u32,
+        layer_max: u32,
+    ) -> anyhow::Result<Vec<u8>> {
+        println!("thumb: begin render_offscreen_rgba {}x{} layers[{},{}]", width, height, layer_min, layer_max);
+        // Update camera
+        self.update_camera(queue, view_proj, eye);
+
+        let color_format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        // Offscreen color target
+        let color_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("thumb_color"),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: color_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        // Depth for this target
+        let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("thumb_depth"),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.depth.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        // Local pipeline compatible with RGBA8UnormSrgb
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("spline_shader_thumb"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(SHADER_WGSL)),
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("pipeline_layout_thumb"),
+            bind_group_layouts: &[&self.camera_bgl],
+            push_constant_ranges: &[],
+        });
+        let vertex_buffers = [
+            wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<QuadVertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &wgpu::vertex_attr_array![0 => Float32x2],
+            },
+            wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<SegmentInstance>() as u64,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &wgpu::vertex_attr_array![1 => Float32x3, 2 => Float32x3, 3 => Float32, 4 => Float32x3],
+            },
+        ];
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("spline_pipeline_thumb"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                buffers: &vertex_buffers,
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: self.depth.format,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::Less,
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("thumb_encoder") });
+        {
+            let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("thumb_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &color_view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: clear[0] as f64, g: clear[1] as f64, b: clear[2] as f64, a: clear[3] as f64 }), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth_view,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            rp.set_vertex_buffer(0, self.quad_vb.slice(..));
+            rp.set_index_buffer(self.quad_ib.slice(..), wgpu::IndexFormat::Uint16);
+            rp.set_pipeline(&pipeline);
+            rp.set_bind_group(0, &self.camera_bind_group, &[]);
+            for s in &self.splines {
+                if s.layer_index < layer_min || s.layer_index > layer_max { continue; }
+                rp.set_vertex_buffer(1, s.instance_buffer.slice(..));
+                rp.draw_indexed(0..self.quad_index_count, 0, 0..s.instance_count);
+            }
+        }
+        // Submit draw work
+        println!("thumb: submitting draw work");
+        queue.submit(std::iter::once(encoder.finish()));
+
+        // Copy texture to a read-mappable buffer (wgpu requires 256-byte aligned row pitch)
+        let bytes_per_pixel: u32 = 4; // RGBA8
+        let unpadded_bytes_per_row = width * bytes_per_pixel;
+        let align: u32 = 256;
+        let padded_bytes_per_row = ((unpadded_bytes_per_row + align - 1) / align) * align;
+        let output_buffer_size = padded_bytes_per_row as u64 * height as u64;
+
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("thumb_readback"),
+            size: output_buffer_size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        println!("thumb: starting copy to buffer (padded_bpr={} unpadded_bpr={})", padded_bytes_per_row, unpadded_bytes_per_row);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("thumb_copy_encoder") });
+        encoder.copy_texture_to_buffer(
+            TexelCopyTextureInfo {
+                texture: &color_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bytes_per_row),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        );
+        let submission_index = queue.submit(std::iter::once(encoder.finish()));
+        println!("thumb: copy submitted (submission_index={:?})", submission_index);
+
+        // Wait for GPU to finish so we can map the buffer
+        println!("thumb: device.poll(Wait) for draw+copy submission");
+        device.poll(wgpu::PollType::Wait{
+            submission_index: Some(submission_index),
+            timeout: None,
+        })?;
+        println!("thumb: device.poll returned (submission complete)");
+
+        // Map and read back
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        println!("thumb: map_async(Read) begin");
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        // Ensure mapping is ready — important: we must poll after starting map_async
+        println!("thumb: device.poll(Wait) for map completion");
+        device.poll(wgpu::PollType::Wait{ submission_index: None, timeout: None })?;
+        println!("thumb: waiting on map_async channel");
+        match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(Ok(_)) => { println!("thumb: map_async completed OK"); }
+            Ok(Err(e)) => { println!("thumb: map_async error: {:?}", e); return Err(anyhow::anyhow!("map_async error: {:?}", e)); }
+            Err(_timeout) => { println!("thumb: ERROR - map_async recv timed out"); return Err(anyhow::anyhow!("map_async recv timeout")); }
+        }
+
+        let view = slice.get_mapped_range();
+        // Strip row padding into a tightly-packed RGBA buffer
+        let mut out = vec![0u8; (width as usize) * (height as usize) * (bytes_per_pixel as usize)];
+        let row_src_stride = padded_bytes_per_row as usize;
+        let row_dst_stride = unpadded_bytes_per_row as usize;
+        for y in 0..(height as usize) {
+            let src_offset = y * row_src_stride;
+            let dst_offset = y * row_dst_stride;
+            out[dst_offset..dst_offset + row_dst_stride]
+                .copy_from_slice(&view[src_offset..src_offset + row_dst_stride]);
+        }
+        drop(view);
+        readback.unmap();
+
+        println!("thumb: readback complete -> {} bytes", out.len());
+
+        Ok(out)
     }
 }
 
@@ -798,7 +1012,41 @@ impl App {
     fn export_gcode_now(&mut self) {
         // Export from cached path
         if let Some(ref path) = self.current_path {
-            let g = path.to_gcode(&self.gcode_settings);
+            let mut g = path.to_gcode(&self.gcode_settings);
+
+            // Embed thumbnails (native only for now)
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.gcode_settings.emit_thumbnails && !self.renderer3d.splines.is_empty() {
+                println!("export: thumbnails requested");
+                if let Some((vp, eye)) = self.compute_thumbnail_view(&path, 200, 200) {
+                    println!("export: have camera for thumbs");
+                    let sizes = if self.gcode_settings.thumbnail_sizes.is_empty() { vec![(32u32,32u32),(200u32,200u32)] } else { self.gcode_settings.thumbnail_sizes.clone() };
+                    let mut blocks: Vec<String> = Vec::new();
+                    for (w,h) in sizes {
+                        println!("export: rendering thumb {}x{}", w, h);
+                        if let Ok(rgba) = self.renderer3d.render_offscreen_rgba(&self.device, &self.queue, w, h, vp, eye, [0.06,0.06,0.07,1.0], self.layer_min, self.layer_max) {
+                            println!("export: got RGBA {} bytes", rgba.len());
+                            if let Ok(png_bytes) = Self::encode_png_rgba(w, h, &rgba) {
+                                println!("export: encoded PNG ({} bytes) for {}x{}", png_bytes.len(), w, h);
+                                let b64 = BASE64_STD.encode(&png_bytes);
+                                let wrapped = Self::wrap_base64_lines(&b64, 78);
+                                let blk = format!("; thumbnail begin {}x{} {}\n{}\n; thumbnail end\n", w, h, png_bytes.len(), wrapped);
+                                blocks.push(blk);
+                            } else {
+                                println!("export: PNG encode failed for {}x{}", w, h);
+                            }
+                        } else {
+                            println!("export: render_offscreen_rgba failed for {}x{}", w, h);
+                        }
+                    }
+                    if !blocks.is_empty() {
+                        println!("export: injecting {} thumbnail blocks", blocks.len());
+                        g = Self::inject_thumbnails_after_header(&g, &blocks.join(""));
+                    } else {
+                        println!("export: no thumbnail blocks produced");
+                    }
+                }
+            }
 
             #[cfg(not(target_arch = "wasm32"))]
             {
@@ -825,6 +1073,143 @@ impl App {
         } else {
             self.last_export_info = Some("No generated path. Click Generate first.".to_string());
         }
+    }
+
+    // Compute a pleasing isometric thumbnail camera matrices for WxH.
+    fn compute_thumbnail_view(&self, path: &FDMPath, w: u32, h: u32) -> Option<(Mat4, Vec3)> {
+        let aabb = path.aabb_mm()?;
+        let min = glam::Vec3::new(aabb.0[0], aabb.0[1], aabb.0[2]);
+        let max = glam::Vec3::new(aabb.1[0], aabb.1[1], aabb.1[2]);
+        let center = 0.5 * (min + max);
+        let ext = (max - min).abs();
+        let aspect = (w as f32 / h as f32).max(1e-3);
+        let fov_y = self.camera.fov_y;
+
+        // Fit using a bounding-sphere heuristic (more conservative than axis-only);
+        // ensures the entire model fits even after yaw/pitch rotation.
+        let radius = 0.5 * ext.length().max(1e-6);
+        let half_v = fov_y * 0.5;
+        let hfov = 2.0 * ((half_v.tan() * aspect).atan());
+        let half_h = hfov * 0.5;
+
+        // Required distance so that the sphere fits fully within the vertical and horizontal FOVs.
+        let need_v = (radius / half_v.sin()).max(1.0);
+        let need_h = (radius / half_h.sin()).max(1.0);
+        let mut dist = need_v.max(need_h);
+
+        // Add generous margin so thumbnails aren't too tight.
+        dist *= 1.05;
+
+        // Classic isometric-ish view
+        let yaw: f32 = std::f32::consts::FRAC_PI_4; // 45°
+        let pitch: f32 = -0.5235988; // 30° in rad
+        let dir = glam::Vec3::new(yaw.cos()*pitch.cos(), yaw.sin()*pitch.cos(), pitch.sin());
+        let eye = center - dir * dist;
+
+        // Near/far planes based on the bounding sphere
+        let mut znear = (dist - radius * 1.1).max(0.01);
+        // Avoid pathological near values too close to zero
+        if znear < 0.01 { znear = 0.01; }
+        let zfar = (dist + radius * 2.2).max(znear + 1.0);
+
+        let view = Mat4::look_at_rh(eye, center, Vec3::Z);
+        let proj = Mat4::perspective_rh_gl(fov_y, aspect, znear, zfar);
+        Some((proj * view, eye))
+    }
+
+    fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> anyhow::Result<Vec<u8>> {
+        let mut buf = Vec::new();
+        let mut encoder = png::Encoder::new(&mut buf, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header()?;
+        writer.write_image_data(rgba)?;
+        writer.finish()?;
+        Ok(buf)
+    }
+
+    fn wrap_base64_lines(s: &str, width: usize) -> String {
+        let mut out = String::with_capacity(s.len() + s.len()/width + 8);
+        let mut i = 0;
+        while i < s.len() {
+            let end = (i + width).min(s.len());
+            out.push_str(&s[i..end]);
+            out.push('\n');
+            i = end;
+        }
+        out
+    }
+
+    fn inject_thumbnails_after_header(g: &str, block: &str) -> String {
+        let anchor = "\n; volume_bounds:";
+        if let Some(idx) = g.find(anchor) {
+            if let Some(line_end) = g[idx..].find('\n') {
+                let insert_pos = idx + line_end + 1;
+                let mut out = String::with_capacity(g.len() + block.len());
+                out.push_str(&g[..insert_pos]);
+                out.push_str(block);
+                out.push_str(&g[insert_pos..]);
+                return out;
+            }
+        }
+        // Fallback: prepend
+        let mut out = String::with_capacity(g.len() + block.len());
+        out.push_str(block);
+        out.push_str(g);
+        out
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn save_thumbnails_pngs(&mut self) {
+        use std::fs;
+        use std::path::PathBuf;
+        println!("thumb-save: begin");
+        if self.renderer3d.splines.is_empty() {
+            self.last_export_info = Some("No geometry to render".to_string());
+            println!("thumb-save: no geometry");
+            return;
+        }
+        let Some(ref path) = self.current_path else {
+            self.last_export_info = Some("No generated path. Click Generate first.".to_string());
+            println!("thumb-save: no generated path");
+            return;
+        };
+        let sizes = if self.gcode_settings.thumbnail_sizes.is_empty() { vec![(32u32,32u32),(200u32,200u32)] } else { self.gcode_settings.thumbnail_sizes.clone() };
+        let Some((vp, eye)) = self.compute_thumbnail_view(&path, 200, 200) else {
+            self.last_export_info = Some("Could not compute thumbnail camera".to_string());
+            println!("thumb-save: failed to compute camera");
+            return;
+        };
+        let mut saved_any = false;
+        let mut p = PathBuf::from("dist");
+        let _ = fs::create_dir_all(&p);
+        let mut msgs: Vec<String> = Vec::new();
+        for (w,h) in sizes {
+            println!("thumb-save: rendering {}x{}", w, h);
+            match self.renderer3d.render_offscreen_rgba(&self.device, &self.queue, w, h, vp, eye, [0.06,0.06,0.07,1.0], self.layer_min, self.layer_max) {
+                Ok(rgba) => {
+                    println!("thumb-save: got RGBA {} bytes", rgba.len());
+                    match Self::encode_png_rgba(w, h, &rgba) {
+                        Ok(bytes) => {
+                            let mut file = p.clone();
+                            file.push(format!("thumb_{}x{}.png", w, h));
+                            match fs::write(&file, &bytes) {
+                                Ok(_) => { saved_any = true; msgs.push(format!("{}x{} -> {}", w, h, file.display())); }
+                                Err(e) => { msgs.push(format!("{}x{} save failed: {}", w, h, e)); }
+                            }
+                        }
+                        Err(e) => { msgs.push(format!("{}x{} encode failed: {}", w, h, e)); }
+                    }
+                }
+                Err(e) => { msgs.push(format!("{}x{} render failed: {}", w, h, e)); }
+            }
+        }
+        if saved_any {
+            self.last_export_info = Some(format!("Saved thumbnails: {}", msgs.join(", ")));
+        } else {
+            self.last_export_info = Some(format!("No thumbnails saved: {}", msgs.join(", ")));
+        }
+        println!("thumb-save: done");
     }
 
     // ---------- Settings persistence ----------
@@ -1505,6 +1890,66 @@ impl App {
                 if s.use_firmware_retract && s.flavor == GcodeFlavor::Marlin {
                     ui.small("Requires Marlin FWRETRACT to be enabled; otherwise disable and use E-based retract.");
                 }
+
+                ui.separator();
+                let mut request_save_thumbs = false;
+                ui.collapsing("Preview thumbnails", |ui| {
+                    let mut local_changed = false;
+                    local_changed |= ui.checkbox(&mut s.emit_thumbnails, "Embed PNG thumbnails in G-code header").changed();
+                    ui.small("Thumbnails are widely supported by Klipper (Mainsail/Fluidd) and by many viewers.");
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        ui.small("Note: Browser build cannot capture images. Exported G-code will not include thumbnails.");
+                    }
+                    if s.emit_thumbnails {
+                        ui.separator();
+                        ui.label("Thumbnail sizes (pixels)");
+                        // Ensure we have at least one slot visible
+                        let mut to_remove: Option<usize> = None;
+                        for (i, wh) in s.thumbnail_sizes.iter_mut().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.label(format!("{}:", i + 1));
+                                let mut w = wh.0 as i32;
+                                let mut h = wh.1 as i32;
+                                let ch_w = ui.add(egui::DragValue::new(&mut w).speed(1).clamp_range(16..=1024)).changed();
+                                ui.label("x");
+                                let ch_h = ui.add(egui::DragValue::new(&mut h).speed(1).clamp_range(16..=1024)).changed();
+                                if ch_w || ch_h {
+                                    wh.0 = w.max(16).min(4096) as u32;
+                                    wh.1 = h.max(16).min(4096) as u32;
+                                    local_changed = true;
+                                }
+                                if ui.button("✕").on_hover_text("Remove this size").clicked() {
+                                    to_remove = Some(i);
+                                }
+                            });
+                        }
+                        if let Some(idx) = to_remove {
+                            if idx < s.thumbnail_sizes.len() { s.thumbnail_sizes.remove(idx); local_changed = true; }
+                        }
+                        ui.horizontal(|ui| {
+                            if ui.button("Add size").clicked() {
+                                let next = if let Some(last) = s.thumbnail_sizes.last().cloned() { last } else { (200, 200) };
+                                s.thumbnail_sizes.push(next);
+                                local_changed = true;
+                            }
+                            if ui.button("Reset default sizes").clicked() {
+                                s.thumbnail_sizes = vec![(32,32), (200,200)];
+                                local_changed = true;
+                            }
+                            #[cfg(not(target_arch = "wasm32"))]
+                            {
+                                if ui.button("Save PNGs to dist/").on_hover_text("Renders thumbnails off-screen and saves PNGs next to preview.gcode").clicked() {
+                                    request_save_thumbs = true;
+                                }
+                            }
+                        });
+                        ui.small("Tip: Common combos include 32x32 and 200x200.");
+                    }
+                    settings_changed |= local_changed;
+                });
+                #[cfg(not(target_arch = "wasm32"))]
+                if request_save_thumbs { self.save_thumbnails_pngs(); }
 
                 // If any G-code setting changed this frame, recompute DRC
                 if settings_changed { self.recompute_drc(); }

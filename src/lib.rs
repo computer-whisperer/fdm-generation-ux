@@ -904,6 +904,10 @@ pub struct GcodeSettings {
     pub klipper_bed_param: String,   // e.g., "BED"
     pub klipper_hotend_param: String,// e.g., "HOTEND0"
     pub use_firmware_retract: bool,   // if true, emit G10/G11; else use E-based absolute retractions
+    /// If true, embed PNG thumbnails (as base64) in G-code comments near the header
+    pub emit_thumbnails: bool,
+    /// Requested thumbnail sizes (width,height). Defaults to 32x32 and 200x200.
+    pub thumbnail_sizes: Vec<(u32, u32)>,
 }
 
 impl Default for GcodeSettings {
@@ -933,6 +937,8 @@ impl Default for GcodeSettings {
             klipper_bed_param: "BED".to_string(),
             klipper_hotend_param: "HOTEND0".to_string(),
             use_firmware_retract: false,
+            emit_thumbnails: false,
+            thumbnail_sizes: vec![(32,32), (200,200)],
         }
     }
 }

@@ -77,6 +77,22 @@ Backlog (lightweight, non‑binding)
 
 Agent Log (append new entries below this line, cull/summarize old entries when it gets lengthy)
 
+2025‑12‑05 19:45 local — Junie (gpt‑5‑2025‑08‑07)
+ - Goal: Off‑screen thumbnail rendering and embedding into G‑code; fix deadlock; improve auto‑framing; add UI and docs.
+ - Changes:
+   - src/main.rs:
+     - Implemented robust GPU→CPU readback for off‑screen renders, with padded row handling, blocking/polling, and map_async completion handling. Added diagnostic printlns with timeouts to avoid deadlocks and to pinpoint stalls.
+     - Added UI section “Preview thumbnails” under G‑code Settings: toggle for embedding, editable sizes list, and native‑only “Save PNGs to dist/” button.
+     - Improved `compute_thumbnail_view` using a bounding‑sphere fit and larger margin for less “zoomed‑in” thumbnails; adjusted near/far.
+     - Export path now logs progress during thumbnail generation and injects blocks after header; helper to save standalone PNGs for inspection.
+   - README.md: Documented embedded thumbnail feature, usage, limitations, and example block format.
+ - Notes:
+   - Lockup root cause: blocking `device.poll(Wait)`/`map_async` on UI thread. Added diagnostics and timeouts; recommend moving capture to a background worker in the future.
+   - Browser/WASM build shows a note; embedding disabled.
+ - Next suggestions:
+   - Gate verbose printlns behind a debug flag and trim before release.
+   - Optional: background worker for capture to avoid any UI stalls; expose margin/yaw/pitch presets in UI; multi‑angle thumbnails.
+
 2025‑12‑05 12:15 local — Junie (gpt‑5‑2025‑08‑07)
  - Goal: Move the on‑screen axis compass to the bottom‑right corner.
  - Changes:

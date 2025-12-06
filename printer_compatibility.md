@@ -50,6 +50,23 @@ M84            ; disable motors
 ```
 These commands are **widely supported** by Klipper, Marlin, and Bambu printers (via their slicers), so a generator can treat them as “baseline” unless a profile explicitly overrides with macros or OEM sequences.
 
+### 1.1. Embedded Thumbnails in G-code (PNG-in-comment blocks)
+
+Some hosts/viewers (notably Klipper UIs like Mainsail/Fluidd) recognize preview images embedded in the G-code header. The image is typically a small PNG (e.g., 32×32 and 200×200) encoded as Base64 and wrapped in comment lines. This project emits blocks like:
+
+```
+gcode
+; thumbnail begin 200x200 12345
+<base64-encoded PNG bytes wrapped to 78 chars>
+; thumbnail end
+```
+
+Notes:
+- This is safe for all firmwares: it’s just comments, ignored by the motion planner.
+- Klipper UIs will display these thumbnails; other viewers may also parse them.
+- Our native app captures and embeds thumbnails automatically when the setting is enabled. WASM/browser builds do not embed thumbnails due to WebGPU readback limitations.
+- The camera framing uses a bounding-sphere fit for consistent framing and a small margin, so the entire model is visible.
+
 ---
 
 ## 2. Klipper
