@@ -77,6 +77,39 @@ Backlog (lightweight, non‑binding)
 
 Agent Log (append new entries below this line, cull/summarize old entries when it gets lengthy)
 
+2025‑12‑06 00:33 local — Junie (gpt‑5‑2025‑08‑07)
+ - Goal: Add a new rotation‑based infill sampling mode to WavyPoisson and move per‑mode configs inside `WavySamplingMode`, showing only relevant UI per mode.
+ - Changes:
+   - src/generators.rs:
+     - Refactored `WavySamplingMode` to carry configs:
+       - `Poisson { density, seed }`, `FixedCountPerMm { members_per_mm, seed }`, and new `Rotation { period: Length, offset_step: Length, base_offset: Length }`.
+     - Removed top‑level `density`, `seed`, and `fixed_members_per_mm` from `WavyPoissonOptions`; defaults now set `sampling_mode = Poisson { density: 0.02, seed: 1 }`.
+     - Implemented Rotation sampling in `generate_wavy_poisson_cube_with`: regular grid with per‑layer phase `shift = base_offset + li*offset_step`, positions where `(pos + shift) % period == 0`; honors keepout when straight and supports wavy inner lines.
+   - src/main.rs:
+     - Updated WavyPoisson UI: ComboBox now includes Rotation; each mode shows only its own fields (Poisson: density+seed; FixedCount: members_per_mm+seed; Rotation: period, offset_step, base_offset as mm sliders). Removed obsolete global seed/density/fixed‑members controls.
+ - Notes: `cargo test` passes (headless wgpu + shader). Rotation defaults: period 5.0 mm, offset step 1.0 mm, base offset 0.0 mm. Behavior matches alternating layer orientation and keepout/wavy options.
+ - Next suggestions: Add a small unit test to verify rotation positions per layer; expose a “snap offset_step to period/N” helper for common rotations; consider persisting per‑mode last‑used params when switching modes.
+
+2025‑12‑06 00:25 local — Junie (gpt‑5‑2025‑08‑07)
+ - Goal: Embed current G‑code generation settings (GcodeSettings) as a human‑readable JSON comment block in exported G‑code alongside generator options.
+ - Changes:
+   - src/main.rs: In export path, after the `generator_options` block, pretty‑print `self.gcode_settings` to JSON and inject a `; gcode_settings begin/end` comment block near the header (same anchor as thumbnails). Included in both native and WASM flows; coexists with thumbnails.
+ - Notes: Uses existing serde derives on `GcodeSettings`. Order of injected metadata: generator options → gcode settings → thumbnails. Consider adding a small test to assert presence/JSON validity of both blocks.
+ - Next suggestions: Add a UI “Copy G‑code settings JSON” button and an import path to apply settings from a pasted JSON block; optionally gate block emission with a checkbox.
+
+2025‑12‑05 23:58 local — Junie (gpt‑5‑2025‑08‑07)
+ - Goal: Embed generator settings used for the model into G‑code as a human‑readable JSON comment block.
+ - Changes:
+   - src/generators.rs:
+     - Derived `serde::Serialize`/`Deserialize` for `HollowCubeOptions`, `GyroidOptions`, `RandomLinesOptions`, `WavyPoissonOptions`, and `WavySamplingMode`.
+     - Added `pub enum GeneratorOptions` (externally tagged) wrapping all option types, with serde derives.
+   - src/main.rs:
+     - Plumbed `GeneratorOptions` through regeneration: `RegenResult { gen_options }`, stored in `App.current_gen_options`.
+     - On export, pretty‑prints `current_gen_options` to JSON and injects it near the header as a `; generator_options begin/end` comment block. Coexists with thumbnail blocks.
+     - Legacy sync path (`regenerate_and_upload`) also sets `current_gen_options`.
+ - Notes: `cargo test` passes (headless wgpu + shader). JSON block is injected even when thumbnails are disabled and on WASM (shown in modal).
+ - Next suggestions: Add a small unit test that ensures the block is present and valid JSON; expose a “Copy settings JSON” button in the UI; optional import path to load options from a pasted JSON block.
+
 2025‑12‑05 23:25 local — Junie (gpt‑5‑2025‑08‑07)
  - Goal: Add controls to WavyPoisson generator — perimeter toggle, sampling‑mode dropdown, and a new fixed‑count‑per‑mm infill method that guarantees the same number of infill members per layer.
  - Changes:

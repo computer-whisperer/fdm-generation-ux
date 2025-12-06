@@ -41,6 +41,7 @@ use gcode_mesh::generators::{
     RandomLinesOptions,
     WavyPoissonOptions,
     WavySamplingMode,
+    GeneratorOptions,
     generate_gyroid_cube_with,
     generate_hollow_cube_with,
     generate_random_lines_cube_with,
@@ -52,6 +53,7 @@ use gcode_mesh::generators::{
 struct RegenResult {
     id: u64,
     path: FDMPath,
+    gen_options: GeneratorOptions,
     // On native, we do GPU upload off the main thread and return GPU buffers.
     // On wasm (no threads), we return CPU splines and upload on the main thread.
     #[cfg(not(target_arch = "wasm32"))]
@@ -754,6 +756,8 @@ struct App {
 
     // Cached FDM path (drives both preview and export)
     current_path: Option<FDMPath>,
+    // The generator options used to produce current_path
+    current_gen_options: Option<GeneratorOptions>,
     // DRC / path checks
     drc_messages: Vec<String>,
     drc_error_count: usize,
@@ -994,6 +998,7 @@ impl App {
             #[cfg(target_arch = "wasm32")]
             dbg_input: 0,
             current_path: None,
+            current_gen_options: None,
             drc_messages: Vec::new(),
             drc_error_count: 0,
             drc_warn_count: 0,
@@ -1015,6 +1020,36 @@ impl App {
         if let Some(ref path) = self.current_path {
             let mut g = path.to_gcode(&self.gcode_settings);
 
+            // Always embed generator options (if known) as a JSON comment block near the header
+            let mut meta_blocks: Vec<String> = Vec::new();
+            if let Some(ref gen_opts) = self.current_gen_options {
+                if let Ok(json) = serde_json::to_string_pretty(gen_opts) {
+                    let commented: String = json
+                        .lines()
+                        .map(|line| format!("; {}\n", line))
+                        .collect();
+                    let blk = format!(
+                        ";\n; generator_options begin json\n{}; generator_options end\n;\n",
+                        commented
+                    );
+                    meta_blocks.push(blk);
+                }
+            }
+
+            // Embed current G-code generation settings as a JSON comment block
+            if let Ok(json) = serde_json::to_string_pretty(&self.gcode_settings) {
+                let commented: String = json
+                    .lines()
+                    .map(|line| format!("; {}\n", line))
+                    .collect();
+                let blk = format!(
+                    ";\n; gcode_settings begin json\n{}; gcode_settings end\n;\n",
+                    commented
+                );
+                meta_blocks.push(blk);
+            }
+
+            let mut injected_meta = false;
             // Embed thumbnails (native only for now)
             #[cfg(not(target_arch = "wasm32"))]
             if self.gcode_settings.emit_thumbnails && !self.renderer3d.splines.is_empty() {
@@ -1022,7 +1057,7 @@ impl App {
                 if let Some((vp, eye)) = self.compute_thumbnail_view(&path, 200, 200) {
                     println!("export: have camera for thumbs");
                     let sizes = if self.gcode_settings.thumbnail_sizes.is_empty() { vec![(32u32,32u32),(200u32,200u32)] } else { self.gcode_settings.thumbnail_sizes.clone() };
-                    let mut blocks: Vec<String> = Vec::new();
+                    // Append thumbnail blocks to meta_blocks (generator options, if any)
                     for (w,h) in sizes {
                         println!("export: rendering thumb {}x{}", w, h);
                         if let Ok(rgba) = self.renderer3d.render_offscreen_rgba(&self.device, &self.queue, w, h, vp, eye, [0.06,0.06,0.07,1.0], self.layer_min, self.layer_max) {
@@ -1041,10 +1076,10 @@ impl App {
                                     ";\n; thumbnail begin {}x{} {}\n{}; thumbnail end\n;\n",
                                     w,
                                     h,
-                                    png_bytes.len(),
+                                    b64.len(),
                                     commented
                                 );
-                                blocks.push(blk);
+                                meta_blocks.push(blk);
                             } else {
                                 println!("export: PNG encode failed for {}x{}", w, h);
                             }
@@ -1052,12 +1087,31 @@ impl App {
                             println!("export: render_offscreen_rgba failed for {}x{}", w, h);
                         }
                     }
-                    if !blocks.is_empty() {
-                        println!("export: injecting {} thumbnail blocks", blocks.len());
-                        g = Self::inject_thumbnails_after_header(&g, &blocks.join(""));
+                    if !meta_blocks.is_empty() {
+                        println!("export: injecting {} metadata blocks (opts + thumbnails)", meta_blocks.len());
+                        g = Self::inject_thumbnails_after_header(&g, &meta_blocks.join(""));
+                        injected_meta = true;
                     } else {
                         println!("export: no thumbnail blocks produced");
                     }
+                }
+            }
+
+            // On non-native targets (or when thumbnails disabled), still inject generator options block if any
+            #[cfg(target_arch = "wasm32")]
+            {
+                if !meta_blocks.is_empty() {
+                    g = Self::inject_thumbnails_after_header(&g, &meta_blocks.join(""));
+                    injected_meta = true;
+                }
+            }
+
+            // Native path: if we didn't inject above (e.g., thumbnails disabled), still inject options block
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                if !injected_meta && !meta_blocks.is_empty() {
+                    g = Self::inject_thumbnails_after_header(&g, &meta_blocks.join(""));
+                    injected_meta = true;
                 }
             }
 
@@ -1668,35 +1722,63 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.label("Sampling mode");
                         egui::ComboBox::from_id_source("wavy_sampling_mode")
-                            .selected_text(match self.wavy_opts.sampling_mode { WavySamplingMode::Poisson => "Poisson", WavySamplingMode::FixedCountPerMm => "Fixed count per mm" })
+                            .selected_text(match &self.wavy_opts.sampling_mode { 
+                                WavySamplingMode::Poisson { .. } => "Poisson",
+                                WavySamplingMode::FixedCountPerMm { .. } => "Fixed count per mm",
+                                WavySamplingMode::Rotation { .. } => "Rotation",
+                            })
                             .show_ui(ui, |ui| {
-                                if ui.selectable_label(matches!(self.wavy_opts.sampling_mode, WavySamplingMode::Poisson), "Poisson").clicked() {
-                                    self.wavy_opts.sampling_mode = WavySamplingMode::Poisson; regen_needed = true;
+                                if ui.selectable_label(matches!(self.wavy_opts.sampling_mode, WavySamplingMode::Poisson { .. }), "Poisson").clicked() {
+                                    self.wavy_opts.sampling_mode = WavySamplingMode::Poisson { density: 0.02, seed: 1 }; regen_needed = true;
                                 }
-                                if ui.selectable_label(matches!(self.wavy_opts.sampling_mode, WavySamplingMode::FixedCountPerMm), "Fixed count per mm").clicked() {
-                                    self.wavy_opts.sampling_mode = WavySamplingMode::FixedCountPerMm; regen_needed = true;
+                                if ui.selectable_label(matches!(self.wavy_opts.sampling_mode, WavySamplingMode::FixedCountPerMm { .. }), "Fixed count per mm").clicked() {
+                                    self.wavy_opts.sampling_mode = WavySamplingMode::FixedCountPerMm { members_per_mm: 0.5, seed: 1 }; regen_needed = true;
+                                }
+                                if ui.selectable_label(matches!(self.wavy_opts.sampling_mode, WavySamplingMode::Rotation { .. }), "Rotation").clicked() {
+                                    self.wavy_opts.sampling_mode = WavySamplingMode::Rotation { 
+                                        period: Length::new::<millimeter>(5.0),
+                                        offset_step: Length::new::<millimeter>(1.0),
+                                        base_offset: Length::new::<millimeter>(0.0),
+                                    }; 
+                                    regen_needed = true;
                                 }
                             });
                     });
-                    match self.wavy_opts.sampling_mode {
-                        WavySamplingMode::Poisson => {
-                            let mut dens = self.wavy_opts.density;
+                    match &mut self.wavy_opts.sampling_mode {
+                        WavySamplingMode::Poisson { density, seed } => {
+                            let mut dens = *density;
                             if ui.add(egui::Slider::new(&mut dens, 0.01..=400.0).logarithmic(true).text("density (lines/mm)")).changed() {
-                                self.wavy_opts.density = dens; regen_needed = true;
+                                *density = dens; regen_needed = true;
+                            }
+                            let mut seed_u64 = *seed;
+                            if ui.add(egui::DragValue::new(&mut seed_u64).speed(1.0).clamp_range(0..=u64::MAX).prefix("seed ")).changed() {
+                                *seed = seed_u64; regen_needed = true;
                             }
                         }
-                        WavySamplingMode::FixedCountPerMm => {
-                            let mut nmm = self.wavy_opts.fixed_members_per_mm;
+                        WavySamplingMode::FixedCountPerMm { members_per_mm, seed } => {
+                            let mut nmm = *members_per_mm;
                             if ui.add(egui::Slider::new(&mut nmm, 0.0..=200.0).logarithmic(true).text("members per mm (per layer)")).changed() {
-                                self.wavy_opts.fixed_members_per_mm = nmm; regen_needed = true;
+                                *members_per_mm = nmm; regen_needed = true;
+                            }
+                            let mut seed_u64 = *seed;
+                            if ui.add(egui::DragValue::new(&mut seed_u64).speed(1.0).clamp_range(0..=u64::MAX).prefix("seed ")).changed() {
+                                *seed = seed_u64; regen_needed = true;
                             }
                             ui.small("Places round(n/mm × window length) members uniformly at random in the layer's allowed window.");
                         }
-                    }
-                    // Seed (deterministic per-layer sampling)
-                    let mut seed_u64 = self.wavy_opts.seed;
-                    if ui.add(egui::DragValue::new(&mut seed_u64).speed(1.0).clamp_range(0..=u64::MAX).prefix("seed ")).changed() {
-                        self.wavy_opts.seed = seed_u64; regen_needed = true;
+                        WavySamplingMode::Rotation { period, offset_step, base_offset } => {
+                            let max_span = self.wavy_opts.side_x.get::<millimeter>().max(self.wavy_opts.side_y.get::<millimeter>()).max(0.001);
+                            let mut p = period.get::<millimeter>();
+                            if ui.add(egui::Slider::new(&mut p, 0.001..=max_span).logarithmic(true).text("period (mm)"))
+                                .changed() { *period = Length::new::<millimeter>(p); regen_needed = true; }
+                            let mut os = offset_step.get::<millimeter>();
+                            if ui.add(egui::Slider::new(&mut os, -max_span..=max_span).text("offset step per layer (mm)"))
+                                .changed() { *offset_step = Length::new::<millimeter>(os); regen_needed = true; }
+                            let mut bo = base_offset.get::<millimeter>();
+                            if ui.add(egui::Slider::new(&mut bo, -max_span..=max_span).text("base offset (mm)"))
+                                .changed() { *base_offset = Length::new::<millimeter>(bo); regen_needed = true; }
+                            ui.small("Lines are placed every `period` mm. Each layer shifts by `offset step`, with an initial `base offset`. Straight/wavy behavior follows the ‘Wavy lines (inner)’ toggle and keepout logic.");
+                        }
                     }
 
                     // Perimeter toggle
@@ -2324,11 +2406,19 @@ impl App {
             let device = self.device.clone();
             thread::spawn(move || {
                 // 1) Generate geometry on background thread
-                let path = match generator {
-                    GeneratorKind::Gyroid => generate_gyroid_cube_with(&gyroid_opts),
-                    GeneratorKind::HollowCube => generate_hollow_cube_with(&hollow_opts),
-                    GeneratorKind::RandomLines => generate_random_lines_cube_with(&random_opts),
-                    GeneratorKind::WavyPoisson => generate_wavy_poisson_cube_with(&wavy_opts),
+                let (path, gen_options) = match generator {
+                    GeneratorKind::Gyroid => {
+                        (generate_gyroid_cube_with(&gyroid_opts), GeneratorOptions::Gyroid(gyroid_opts.clone()))
+                    }
+                    GeneratorKind::HollowCube => {
+                        (generate_hollow_cube_with(&hollow_opts), GeneratorOptions::HollowCube(hollow_opts.clone()))
+                    }
+                    GeneratorKind::RandomLines => {
+                        (generate_random_lines_cube_with(&random_opts), GeneratorOptions::RandomLines(random_opts.clone()))
+                    }
+                    GeneratorKind::WavyPoisson => {
+                        (generate_wavy_poisson_cube_with(&wavy_opts), GeneratorOptions::WavyPoisson(wavy_opts.clone()))
+                    }
                 };
                 let splines = path.generate_splines();
                 if flag.load(Ordering::Relaxed) { return; }
@@ -2365,21 +2455,21 @@ impl App {
                 }
 
                 if flag.load(Ordering::Relaxed) { return; }
-                let _ = tx_upload.send(RegenResult { id, path, gpu_splines, layer_max_available });
+                let _ = tx_upload.send(RegenResult { id, path, gen_options, gpu_splines, layer_max_available });
             });
         }
 
         #[cfg(target_arch = "wasm32")]
         {
             // Synchronous fallback on web: send CPU splines, upload on main thread
-            let path = match generator {
-                GeneratorKind::Gyroid => generate_gyroid_cube_with(&gyroid_opts),
-                GeneratorKind::HollowCube => generate_hollow_cube_with(&hollow_opts),
-                GeneratorKind::RandomLines => generate_random_lines_cube_with(&random_opts),
-                GeneratorKind::WavyPoisson => generate_wavy_poisson_cube_with(&wavy_opts),
+            let (path, gen_options) = match generator {
+                GeneratorKind::Gyroid => (generate_gyroid_cube_with(&gyroid_opts), GeneratorOptions::Gyroid(gyroid_opts.clone())),
+                GeneratorKind::HollowCube => (generate_hollow_cube_with(&hollow_opts), GeneratorOptions::HollowCube(hollow_opts.clone())),
+                GeneratorKind::RandomLines => (generate_random_lines_cube_with(&random_opts), GeneratorOptions::RandomLines(random_opts.clone())),
+                GeneratorKind::WavyPoisson => (generate_wavy_poisson_cube_with(&wavy_opts), GeneratorOptions::WavyPoisson(wavy_opts.clone())),
             };
             let splines = path.generate_splines();
-            let _ = tx.send(RegenResult { id, path, splines });
+            let _ = tx.send(RegenResult { id, path, gen_options, splines });
         }
     }
 
@@ -2393,14 +2483,15 @@ impl App {
 
     fn regenerate_and_upload(&mut self) {
         // Legacy synchronous path (avoid using in normal flow)
-        let path = match self.generator {
-            GeneratorKind::Gyroid => generate_gyroid_cube_with(&self.gyroid_opts),
-            GeneratorKind::HollowCube => generate_hollow_cube_with(&self.hollow_opts),
-            GeneratorKind::RandomLines => generate_random_lines_cube_with(&self.random_opts),
-            GeneratorKind::WavyPoisson => generate_wavy_poisson_cube_with(&self.wavy_opts),
+        let (path, gen_options) = match self.generator {
+            GeneratorKind::Gyroid => (generate_gyroid_cube_with(&self.gyroid_opts), GeneratorOptions::Gyroid(self.gyroid_opts.clone())),
+            GeneratorKind::HollowCube => (generate_hollow_cube_with(&self.hollow_opts), GeneratorOptions::HollowCube(self.hollow_opts.clone())),
+            GeneratorKind::RandomLines => (generate_random_lines_cube_with(&self.random_opts), GeneratorOptions::RandomLines(self.random_opts.clone())),
+            GeneratorKind::WavyPoisson => (generate_wavy_poisson_cube_with(&self.wavy_opts), GeneratorOptions::WavyPoisson(self.wavy_opts.clone())),
         };
         let splines = path.generate_splines();
         self.current_path = Some(path);
+        self.current_gen_options = Some(gen_options);
         self.recompute_drc();
         self.apply_splines(splines);
     }
@@ -2509,6 +2600,7 @@ impl App {
                         // Recentering: pivot camera around scene bounds center when new geometry arrives
                         if let Some(center) = path.center_mm() { self.camera.target = center; }
                         self.current_path = Some(path);
+                        self.current_gen_options = Some(msg.gen_options);
                         self.recompute_drc();
                         self.apply_gpu_splines(msg.gpu_splines, msg.layer_max_available);
                     }
@@ -2517,6 +2609,7 @@ impl App {
                         let path = msg.path;
                         if let Some(center) = path.center_mm() { self.camera.target = center; }
                         self.current_path = Some(path);
+                        self.current_gen_options = Some(msg.gen_options);
                         self.recompute_drc();
                         self.apply_splines(msg.splines);
                     }

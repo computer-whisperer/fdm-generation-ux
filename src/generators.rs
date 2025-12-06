@@ -46,7 +46,7 @@ pub trait Generator {
     fn generate(opts: &Self::Options) -> FDMPath;
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct HollowCubeOptions {
     pub side: Length,
     pub layer_height: Length,
@@ -144,7 +144,7 @@ pub fn generate_hollow_cube(side: f32, layer_height: f32, line_radius: f32) -> F
     })
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct GyroidOptions {
     pub side: Length,
     pub layer_height: Length,
@@ -442,7 +442,7 @@ pub fn generate_gyroid_cube(
 
 // ---------------------- Random Lines (Poisson) Cube ----------------------
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct RandomLinesOptions {
     pub side_x: Length,
     pub side_y: Length,
@@ -795,35 +795,41 @@ pub fn generate_random_lines_cube(
 
 // ---------------------- Wavy Edges (Poisson) Cube ----------------------
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum WavySamplingMode {
     /// Classic Poisson process along the injection axis using exponential gaps.
-    Poisson,
+    Poisson { density: f32, seed: u64 },
     /// Fixed number of members per mm in the injection window. For a window of
     /// length L, places round(n_per_mm * L) members uniformly at random.
-    FixedCountPerMm,
+    FixedCountPerMm { members_per_mm: f32, seed: u64 },
+    /// New rotation-based sampling: lines placed on a regular grid with period P,
+    /// offset each layer by `offset_step`, with a base phase `base_offset`.
+    /// All three are distances (mm).
+    Rotation {
+        period: Length,
+        offset_step: Length,
+        base_offset: Length,
+    },
 }
 
-impl Default for WavySamplingMode { fn default() -> Self { WavySamplingMode::Poisson } }
+impl Default for WavySamplingMode {
+    fn default() -> Self {
+        WavySamplingMode::Poisson { density: 0.02, seed: 1 }
+    }
+}
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct WavyPoissonOptions {
     pub side_x: Length,
     pub side_y: Length,
     pub side_z: Length,
     pub layer_height: Length,
     pub line_width: Length,
-    /// Poisson rate (expected lines per mm) along the injection axis.
-    pub density: f32,
-    /// Deterministic seed for RNG.
-    pub seed: u64,
     /// When false, do not generate sinusoidal side perimeters; infill will still be
     /// generated (straight or wavy inner depending on `wavy_inner_lines`).
     pub enable_sinusoidal_perimeters: bool,
     /// Infill sampling mode: Poisson (rate) or FixedCountPerMm (budget).
     pub sampling_mode: WavySamplingMode,
-    /// For `FixedCountPerMm`, number of infill members per mm within the allowed window.
-    pub fixed_members_per_mm: f32,
 
     /// Sinusoid amplitude (mm) orthogonal to each edge.
     pub amplitude: Length,
@@ -865,6 +871,17 @@ pub struct WavyPoissonOptions {
     pub zhop_out: Length,
 }
 
+/// Wrapper over all generator option types so we can persist/serialize which
+/// generator produced the current path and with what parameters.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "generator", content = "options")]
+pub enum GeneratorOptions {
+    Gyroid(GyroidOptions),
+    HollowCube(HollowCubeOptions),
+    RandomLines(RandomLinesOptions),
+    WavyPoisson(WavyPoissonOptions),
+}
+
 impl Default for WavyPoissonOptions {
     fn default() -> Self {
         Self {
@@ -873,11 +890,8 @@ impl Default for WavyPoissonOptions {
             side_z: Length::new::<millimeter>(20.0),
             layer_height: Length::new::<millimeter>(0.20),
             line_width: Length::new::<millimeter>(0.20),
-            density: 0.02,
-            seed: 1,
             enable_sinusoidal_perimeters: true,
-            sampling_mode: WavySamplingMode::Poisson,
-            fixed_members_per_mm: 0.5,
+            sampling_mode: WavySamplingMode::Poisson { density: 0.02, seed: 1 },
             amplitude: Length::new::<millimeter>(0.3),
             freq_x_cyc_per_unit: 0.5, // cycles per unit along X edges
             freq_y_cyc_per_unit: 0.5, // cycles per unit along Y edges
@@ -973,7 +987,6 @@ pub fn generate_wavy_poisson_cube_with(o: &WavyPoissonOptions) -> FDMPath {
             let z_prev = if li > 0 { (li as f32 - 1.0) * layer_h } else { z };
             let phase_turns_prev = o.vert_phase_cyc_per_unit * z_prev;
             let orient_flag = (li as u64) & 1;
-            let base_seed = o.seed ^ (li as u64).wrapping_mul(0xA0761D6478BD642F) ^ (orient_flag.wrapping_mul(0xE7037ED1A0B428DB));
 
             if is_x_line_layer {
                 // X-spanning lines; sample Y positions
@@ -983,10 +996,13 @@ pub fn generate_wavy_poisson_cube_with(o: &WavyPoissonOptions) -> FDMPath {
                 let inj_min = (min_y + keepout).min(max_y);
                 let inj_max = (max_y - keepout).max(min_y);
                 if inj_min + 1e-6 <= inj_max {
-                    match o.sampling_mode {
-                        WavySamplingMode::Poisson => {
-                            let lambda = o.density.max(0.0);
+                    match &o.sampling_mode {
+                        WavySamplingMode::Poisson { density, seed } => {
+                            let lambda = (*density).max(0.0);
                             if lambda > 0.0 {
+                                let base_seed = (*seed)
+                                    ^ (li as u64).wrapping_mul(0xA0761D6478BD642F)
+                                    ^ (orient_flag.wrapping_mul(0xE7037ED1A0B428DB));
                                 let mut rng = SplitMix64::new(base_seed);
                                 let exp_gap = |rng: &mut SplitMix64, rate: f32| -> f32 {
                                     let mut u = rng.next_f32();
@@ -1036,15 +1052,64 @@ pub fn generate_wavy_poisson_cube_with(o: &WavyPoissonOptions) -> FDMPath {
                                 }
                             }
                         }
-                        WavySamplingMode::FixedCountPerMm => {
-                            let n_per_mm = o.fixed_members_per_mm.max(0.0);
+                        WavySamplingMode::FixedCountPerMm { members_per_mm, seed } => {
+                            let n_per_mm = (*members_per_mm).max(0.0);
                             let len = (inj_max - inj_min).max(0.0);
                             let k = (n_per_mm * len).round() as usize;
                             if k > 0 {
+                                let base_seed = (*seed)
+                                    ^ (li as u64).wrapping_mul(0xA0761D6478BD642F)
+                                    ^ (orient_flag.wrapping_mul(0xE7037ED1A0B428DB));
                                 let mut rng = SplitMix64::new(base_seed ^ 0x9E3779B97F4A7C15);
                                 let mut ys: Vec<f32> = (0..k).map(|_| inj_min + rng.next_f32() * (inj_max - inj_min)).collect();
                                 ys.sort_by(|a, b| a.partial_cmp(b).unwrap());
                                 for &y in &ys {
+                                    if o.wavy_inner_lines {
+                                        let cycles_x = o.freq_x_cyc_per_unit * (max_x - min_x);
+                                        let n = samples_for_cycles(cycles_x, o.samples_per_cycle);
+                                        let x0 = min_x - if extend_x { side_overlap } else { 0.0 };
+                                        let x1 = max_x + if extend_x { side_overlap } else { 0.0 };
+                                        let mut pts = Vec::with_capacity(n);
+                                        for i in 0..n {
+                                            let t = i as f32 / (n - 1).max(1) as f32;
+                                            let x = x0 + t * (x1 - x0);
+                                            let arg = two_pi * (o.freq_x_cyc_per_unit * x + phase_turns_z);
+                                            let yw = y + amp * arg.sin();
+                                            pts.push(Vec3::new(x, yw, z));
+                                        }
+                                        infill_polys.push(Polyline { points: pts, radius: line_r });
+                                    } else {
+                                        let (x0, x1) = if o.enable_sinusoidal_perimeters && li > 0 {
+                                            let arg = two_pi * (o.freq_y_cyc_per_unit * y + phase_turns_prev);
+                                            let x_left = min_x + amplitude * (arg).sin();
+                                            let x_right = max_x + amplitude * (arg).sin();
+                                            (x_left - side_overlap, x_right + side_overlap)
+                                        } else {
+                                            (if extend_x { min_x - side_overlap } else { min_x },
+                                             if extend_x { max_x + side_overlap } else { max_x })
+                                        };
+                                        infill_polys.push(Polyline { points: vec![Vec3::new(x0, y, z), Vec3::new(x1, y, z)], radius: line_r });
+                                    }
+                                }
+                            }
+                        }
+                        WavySamplingMode::Rotation { period, offset_step, base_offset } => {
+                            let period = period.get::<millimeter>().abs();
+                            if period > 1e-6 {
+                                let step = offset_step.get::<millimeter>();
+                                let base = base_offset.get::<millimeter>();
+                                // shift = base + li*step (phase advance), wrapped to [0, period)
+                                let mut shift = base + (li as f32) * step;
+                                // wrap shift into [0, period)
+                                if period.is_finite() {
+                                    shift = shift.rem_euclid(period);
+                                }
+                                // positions y such that (y + shift) % period == 0 → y = k*period - shift
+                                let k_start = ((inj_min + shift) / period).ceil() as i32;
+                                let k_end = ((inj_max + shift) / period).floor() as i32;
+                                for k in k_start..=k_end {
+                                    let y = (k as f32) * period - shift;
+                                    if y + 1e-6 < inj_min || y - 1e-6 > inj_max { continue; }
                                     if o.wavy_inner_lines {
                                         let cycles_x = o.freq_x_cyc_per_unit * (max_x - min_x);
                                         let n = samples_for_cycles(cycles_x, o.samples_per_cycle);
@@ -1084,10 +1149,13 @@ pub fn generate_wavy_poisson_cube_with(o: &WavyPoissonOptions) -> FDMPath {
                 let inj_min = (min_x + keepout).min(max_x);
                 let inj_max = (max_x - keepout).max(min_x);
                 if inj_min + 1e-6 <= inj_max {
-                    match o.sampling_mode {
-                        WavySamplingMode::Poisson => {
-                            let lambda = o.density.max(0.0);
+                    match &o.sampling_mode {
+                        WavySamplingMode::Poisson { density, seed } => {
+                            let lambda = (*density).max(0.0);
                             if lambda > 0.0 {
+                                let base_seed = (*seed)
+                                    ^ (li as u64).wrapping_mul(0xA0761D6478BD642F)
+                                    ^ (orient_flag.wrapping_mul(0xE7037ED1A0B428DB));
                                 let mut rng = SplitMix64::new(base_seed);
                                 let exp_gap = |rng: &mut SplitMix64, rate: f32| -> f32 {
                                     let mut u = rng.next_f32();
@@ -1135,15 +1203,62 @@ pub fn generate_wavy_poisson_cube_with(o: &WavyPoissonOptions) -> FDMPath {
                                 }
                             }
                         }
-                        WavySamplingMode::FixedCountPerMm => {
-                            let n_per_mm = o.fixed_members_per_mm.max(0.0);
+                        WavySamplingMode::FixedCountPerMm { members_per_mm, seed } => {
+                            let n_per_mm = (*members_per_mm).max(0.0);
                             let len = (inj_max - inj_min).max(0.0);
                             let k = (n_per_mm * len).round() as usize;
                             if k > 0 {
+                                let base_seed = (*seed)
+                                    ^ (li as u64).wrapping_mul(0xA0761D6478BD642F)
+                                    ^ (orient_flag.wrapping_mul(0xE7037ED1A0B428DB));
                                 let mut rng = SplitMix64::new(base_seed ^ 0xD1B54A32D192ED03);
                                 let mut xs: Vec<f32> = (0..k).map(|_| inj_min + rng.next_f32() * (inj_max - inj_min)).collect();
                                 xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
                                 for &x in &xs {
+                                    if o.wavy_inner_lines {
+                                        let cycles_y = o.freq_y_cyc_per_unit * (max_y - min_y);
+                                        let n = samples_for_cycles(cycles_y, o.samples_per_cycle);
+                                        let y0 = min_y - if extend_y { side_overlap } else { 0.0 };
+                                        let y1 = max_y + if extend_y { side_overlap } else { 0.0 };
+                                        let mut pts = Vec::with_capacity(n);
+                                        for i in 0..n {
+                                            let t = i as f32 / (n - 1).max(1) as f32;
+                                            let y = y0 + t * (y1 - y0);
+                                            let arg = two_pi * (o.freq_y_cyc_per_unit * y + phase_turns_z);
+                                            let xw = x + amp * arg.sin();
+                                            pts.push(Vec3::new(xw, y, z));
+                                        }
+                                        infill_polys.push(Polyline { points: pts, radius: line_r });
+                                    } else {
+                                        let (y0, y1) = if o.enable_sinusoidal_perimeters && li > 0 {
+                                            let arg = two_pi * (o.freq_x_cyc_per_unit * x + phase_turns_prev);
+                                            let y_bottom = min_y + amplitude * (arg).sin();
+                                            let y_top = max_y + amplitude * (arg).sin();
+                                            (y_bottom - side_overlap, y_top + side_overlap)
+                                        } else {
+                                            (if extend_y { min_y - side_overlap } else { min_y },
+                                             if extend_y { max_y + side_overlap } else { max_y })
+                                        };
+                                        infill_polys.push(Polyline { points: vec![Vec3::new(x, y0, z), Vec3::new(x, y1, z)], radius: line_r });
+                                    }
+                                }
+                            }
+                        }
+                        WavySamplingMode::Rotation { period, offset_step, base_offset } => {
+                            let period = period.get::<millimeter>().abs();
+                            if period > 1e-6 {
+                                let step = offset_step.get::<millimeter>();
+                                let base = base_offset.get::<millimeter>();
+                                let mut shift = base + (li as f32) * step;
+                                if period.is_finite() {
+                                    shift = shift.rem_euclid(period);
+                                }
+                                // positions x such that (x + shift) % period == 0 → x = k*period - shift
+                                let k_start = ((inj_min + shift) / period).ceil() as i32;
+                                let k_end = ((inj_max + shift) / period).floor() as i32;
+                                for k in k_start..=k_end {
+                                    let x = (k as f32) * period - shift;
+                                    if x + 1e-6 < inj_min || x - 1e-6 > inj_max { continue; }
                                     if o.wavy_inner_lines {
                                         let cycles_y = o.freq_y_cyc_per_unit * (max_y - min_y);
                                         let n = samples_for_cycles(cycles_y, o.samples_per_cycle);
