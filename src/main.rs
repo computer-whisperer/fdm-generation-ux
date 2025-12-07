@@ -1848,6 +1848,42 @@ impl App {
                     });
 
                     ui.separator();
+                    ui.collapsing("Span bracing (infill, based on previous layer)", |ui| {
+                        let mut any = false;
+                        any |= ui.checkbox(&mut self.wavy_opts.enable_span_bracing, "Enable span bracing for straight inner lines").changed();
+                        if self.wavy_opts.wavy_inner_lines {
+                            ui.small("Span bracing applies only to straight inner lines; disable ‘Wavy lines (inner)’ to use bracing.");
+                        }
+                        ui.horizontal(|ui| {
+                            any |= ui.checkbox(&mut self.wavy_opts.include_prev_infill_as_support, "Use previous infill as support").changed();
+                            any |= ui.checkbox(&mut self.wavy_opts.include_prev_perimeters_as_support, "Use previous perimeters as support").changed();
+                        });
+                        ui.horizontal(|ui| {
+                            let mut on_c = self.wavy_opts.brace_on_count as i32;
+                            let mut off_c = self.wavy_opts.brace_off_count as i32;
+                            any |= ui.add(egui::DragValue::new(&mut on_c).clamp_range(0..=100).speed(0.2).prefix("on spans: ")).changed();
+                            any |= ui.add(egui::DragValue::new(&mut off_c).clamp_range(0..=100).speed(0.2).prefix("off spans: ")).changed();
+                            on_c = on_c.max(0); off_c = off_c.max(0);
+                            self.wavy_opts.brace_on_count = on_c as u32;
+                            self.wavy_opts.brace_off_count = off_c as u32;
+                        });
+                        any |= ui.checkbox(&mut self.wavy_opts.brace_start_present_first, "Start with present span at first boundary").changed();
+                        any |= ui.checkbox(&mut self.wavy_opts.brace_alternate_parity_between_lines, "Alternate start parity between adjacent lines").changed();
+                        let mut min_span = self.wavy_opts.brace_min_span.get::<millimeter>();
+                        let mut tol = self.wavy_opts.brace_merge_tolerance.get::<millimeter>();
+                        let mut ext = self.wavy_opts.brace_span_extension.get::<millimeter>();
+                        any |= ui.add(egui::Slider::new(&mut min_span, 0.0..=5.0).text("minimum span (mm)")).changed();
+                        any |= ui.add(egui::Slider::new(&mut tol, 0.0..=1.0).text("brace merge tolerance (mm)")).changed();
+                        any |= ui.add(egui::Slider::new(&mut ext, 0.0..=5.0).text("span extension beyond braces (mm)")).changed();
+                        if any {
+                            self.wavy_opts.brace_min_span = Length::new::<millimeter>(min_span.max(0.0));
+                            self.wavy_opts.brace_merge_tolerance = Length::new::<millimeter>(tol.max(0.0));
+                            self.wavy_opts.brace_span_extension = Length::new::<millimeter>(ext.max(0.0));
+                            regen_needed = true;
+                        }
+                    });
+
+                    ui.separator();
                     ui.collapsing("Travel/Retraction & Z-hop (generator-level)", |ui| {
                         let mut any = false;
                         any |= ui.checkbox(&mut self.wavy_opts.enable_retractions, "Enable retractions on travels").changed();

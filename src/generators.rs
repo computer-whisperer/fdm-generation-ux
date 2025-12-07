@@ -856,6 +856,39 @@ pub struct WavyPoissonOptions {
     /// When true, inner infill lines are sinusoidal with the same frequency
     /// and phase as the perimeters in that layer; keepout is ignored.
     pub wavy_inner_lines: bool,
+
+    // Infill span bracing (based on previous layer supports)
+    /// When enabled, straight infill lines are broken into present/absent spans
+    /// using brace points from intersections with the previous layer's supports.
+    #[serde(default)]
+    pub enable_span_bracing: bool,
+    /// Include previous layer's infill lines as supports when computing braces.
+    #[serde(default)]
+    pub include_prev_infill_as_support: bool,
+    /// Include previous layer's side perimeters as supports when computing braces.
+    #[serde(default)]
+    pub include_prev_perimeters_as_support: bool,
+    /// Number of consecutive spans to keep (print) before turning off, in the on/off pattern.
+    #[serde(default)]
+    pub brace_on_count: u32,
+    /// Number of consecutive spans to skip (not print) after an on run.
+    #[serde(default)]
+    pub brace_off_count: u32,
+    /// If true, the first span starts as present; otherwise absent. Adjacent lines may flip.
+    #[serde(default)]
+    pub brace_start_present_first: bool,
+    /// If true, adjacent parallel lines on the same layer alternate the starting parity.
+    #[serde(default)]
+    pub brace_alternate_parity_between_lines: bool,
+    /// Minimum printable span length (mm); shorter present spans are dropped.
+    #[serde(default)]
+    pub brace_min_span: Length,
+    /// Merge brace points closer than this tolerance (mm) when building spans.
+    #[serde(default)]
+    pub brace_merge_tolerance: Length,
+    /// Extend each kept span by this amount (mm) on both sides, clamped to bounds.
+    #[serde(default)]
+    pub brace_span_extension: Length,
     // Sequencing controls
     pub enable_retractions: bool,
     pub retract_length: Length,
@@ -905,6 +938,16 @@ impl Default for WavyPoissonOptions {
             infill_flow_mult: 1.0,
             top_bottom_flow_mult: 1.0,
             wavy_inner_lines: false,
+            enable_span_bracing: true,
+            include_prev_infill_as_support: true,
+            include_prev_perimeters_as_support: true,
+            brace_on_count: 1,
+            brace_off_count: 1,
+            brace_start_present_first: true,
+            brace_alternate_parity_between_lines: true,
+            brace_min_span: Length::new::<millimeter>(0.40),
+            brace_merge_tolerance: Length::new::<millimeter>(0.05),
+            brace_span_extension: Length::new::<millimeter>(0.20),
             enable_retractions: false,
             retract_length: Length::new::<millimeter>(0.8),
             unretract_extra: Length::new::<millimeter>(0.0),
@@ -953,6 +996,10 @@ pub fn generate_wavy_poisson_cube_with(o: &WavyPoissonOptions) -> FDMPath {
 
     let mut layers = Vec::with_capacity(num_layers);
 
+    // Cache previous layer supports for span bracing
+    let mut prev_infill_supports: Vec<Polyline> = Vec::new();
+    let mut prev_perimeter_supports: Vec<Polyline> = Vec::new();
+
     for li in 0..num_layers {
         let z = li as f32 * layer_h + 0.5 * layer_h;
         let is_bottom_layer = li == 0;
@@ -987,6 +1034,114 @@ pub fn generate_wavy_poisson_cube_with(o: &WavyPoissonOptions) -> FDMPath {
             let z_prev = if li > 0 { (li as f32 - 1.0) * layer_h } else { z };
             let phase_turns_prev = o.vert_phase_cyc_per_unit * z_prev;
             let orient_flag = (li as u64) & 1;
+
+            // Helpers for span bracing (only for straight inner lines)
+            let tol = o.brace_merge_tolerance.get::<millimeter>().abs();
+            let min_span = o.brace_min_span.get::<millimeter>().max(0.0);
+            let ext = o.brace_span_extension.get::<millimeter>().max(0.0);
+
+            // Intersection helpers
+            let mut intersections_with_y = |yq: f32| -> Vec<f32> {
+                let mut xs: Vec<f32> = Vec::new();
+                let select_poly_sets: [&Vec<Polyline>; 2] = [&prev_infill_supports, &prev_perimeter_supports];
+                for (ix_set, set) in select_poly_sets.iter().enumerate() {
+                    if (ix_set == 0 && !o.include_prev_infill_as_support) || (ix_set == 1 && !o.include_prev_perimeters_as_support) { continue; }
+                    for pl in set.iter() {
+                        for w in pl.points.windows(2) {
+                            let p0 = w[0];
+                            let p1 = w[1];
+                            let y0 = p0.y; let y1 = p1.y;
+                            let ymin = y0.min(y1); let ymax = y0.max(y1);
+                            if yq < ymin - 1e-6 || yq > ymax + 1e-6 { continue; }
+                            let dy = y1 - y0;
+                            if dy.abs() < 1e-9 { continue; }
+                            let t = (yq - y0) / dy;
+                            if t < -1e-6 || t > 1.0 + 1e-6 { continue; }
+                            let x = p0.x + t * (p1.x - p0.x);
+                            xs.push(x);
+                        }
+                    }
+                }
+                xs
+            };
+            let mut intersections_with_x = |xq: f32| -> Vec<f32> {
+                let mut ys: Vec<f32> = Vec::new();
+                let select_poly_sets: [&Vec<Polyline>; 2] = [&prev_infill_supports, &prev_perimeter_supports];
+                for (ix_set, set) in select_poly_sets.iter().enumerate() {
+                    if (ix_set == 0 && !o.include_prev_infill_as_support) || (ix_set == 1 && !o.include_prev_perimeters_as_support) { continue; }
+                    for pl in set.iter() {
+                        for w in pl.points.windows(2) {
+                            let p0 = w[0];
+                            let p1 = w[1];
+                            let x0 = p0.x; let x1 = p1.x;
+                            let xmin = x0.min(x1); let xmax = x0.max(x1);
+                            if xq < xmin - 1e-6 || xq > xmax + 1e-6 { continue; }
+                            let dx = x1 - x0;
+                            if dx.abs() < 1e-9 { continue; }
+                            let t = (xq - x0) / dx;
+                            if t < -1e-6 || t > 1.0 + 1e-6 { continue; }
+                            let y = p0.y + t * (p1.y - p0.y);
+                            ys.push(y);
+                        }
+                    }
+                }
+                ys
+            };
+
+            // Build on/off span pattern iterator
+            let build_spans_from_braces = |mut bounds0: f32, mut bounds1: f32, mut braces: Vec<f32>, start_present: bool, on_count: u32, off_count: u32| -> Vec<(f32, f32)> {
+                if bounds0 > bounds1 { std::mem::swap(&mut bounds0, &mut bounds1); }
+                // include bounds and brace points within bounds
+                braces.retain(|&v| v.is_finite() && v >= bounds0 - 1e-6 && v <= bounds1 + 1e-6);
+                // merge tolerance
+                braces.sort_by(|a,b| a.partial_cmp(b).unwrap());
+                let mut merged: Vec<f32> = Vec::new();
+                for v in braces { if merged.last().map_or(true, |last| (v - *last).abs() > tol) { merged.push(v); } }
+                let mut pts: Vec<f32> = Vec::with_capacity(merged.len()+2);
+                pts.push(bounds0);
+                pts.extend(merged.into_iter());
+                pts.push(bounds1);
+                // produce spans between consecutive points
+                let mut out: Vec<(f32,f32)> = Vec::new();
+                if pts.len() < 2 { return out; }
+                let mut present = start_present;
+                let mut on_left = if on_count == 0 { u32::MAX } else { on_count };
+                let mut off_left = if off_count == 0 { u32::MAX } else { off_count };
+                for w in pts.windows(2) {
+                    let a = w[0]; let b = w[1];
+                    if present { out.push((a,b)); }
+                    // consume one span
+                    if present {
+                        if on_left > 0 { on_left -= 1; }
+                        if on_left == 0 { present = off_count == 0; on_left = if on_count == 0 { u32::MAX } else { on_count }; if off_count != 0 { off_left = off_count; } }
+                    } else {
+                        if off_left > 0 { off_left -= 1; }
+                        if off_left == 0 { present = on_count != 0; off_left = if off_count == 0 { u32::MAX } else { off_count }; if on_count != 0 { on_left = on_count; } }
+                    }
+                }
+                out
+            };
+
+            // Extend and filter spans
+            let extend_and_filter = |mut spans: Vec<(f32,f32)>, b0: f32, b1: f32| -> Vec<(f32,f32)> {
+                if spans.is_empty() { return spans; }
+                let mut out: Vec<(f32,f32)> = Vec::new();
+                let (lo, hi) = if b0 <= b1 { (b0,b1) } else { (b1,b0) };
+                // sort
+                spans.sort_by(|a,b| a.0.partial_cmp(&b.0).unwrap());
+                let mut cur = (spans[0].0 - ext, spans[0].1 + ext);
+                cur.0 = cur.0.max(lo); cur.1 = cur.1.min(hi);
+                for s in spans.into_iter().skip(1) {
+                    let mut a = s.0 - ext; let mut b = s.1 + ext;
+                    if a < lo { a = lo; } if b > hi { b = hi; }
+                    if a <= cur.1 + tol { cur.1 = cur.1.max(b); } else { if cur.1 - cur.0 >= min_span { out.push(cur); } cur = (a,b); }
+                }
+                if cur.1 - cur.0 >= min_span { out.push(cur); }
+                out
+            };
+
+            // Track parity alternation per layer
+            let mut produced_line_count: usize = 0;
 
             if is_x_line_layer {
                 // X-spanning lines; sample Y positions
@@ -1037,8 +1192,22 @@ pub fn generate_wavy_poisson_cube_with(o: &WavyPoissonOptions) -> FDMPath {
                                             (if extend_x { min_x - side_overlap } else { min_x },
                                              if extend_x { max_x + side_overlap } else { max_x })
                                         };
-                                        // li==0 already covered by straight bounds above
-                                        infill_polys.push(Polyline { points: vec![Vec3::new(x0, y, z), Vec3::new(x1, y, z)], radius: line_r });
+                                        if o.enable_span_bracing && !o.wavy_inner_lines && li > 0 {
+                                            // Build braces from previous layer supports
+                                            let mut braces = intersections_with_y(y);
+                                            let line_flip = o.brace_alternate_parity_between_lines && (produced_line_count % 2 == 1);
+                                            let layer_pair_flip = ((li / 2) & 1) == 1;
+                                            let mut start_present = o.brace_start_present_first;
+                                            if line_flip { start_present = !start_present; }
+                                            if layer_pair_flip { start_present = !start_present; }
+                                            let spans = build_spans_from_braces(x0, x1, braces, start_present, o.brace_on_count, o.brace_off_count);
+                                            let spans = extend_and_filter(spans, x0, x1);
+                                            for (a,b) in spans { infill_polys.push(Polyline { points: vec![Vec3::new(a,y,z), Vec3::new(b,y,z)], radius: line_r }); }
+                                        } else {
+                                            // li==0 already covered by straight bounds above or bracing disabled
+                                            infill_polys.push(Polyline { points: vec![Vec3::new(x0, y, z), Vec3::new(x1, y, z)], radius: line_r });
+                                        }
+                                        produced_line_count += 1;
                                     }
                                     // Next
                                     let mut rng2 = SplitMix64::new(rng.next_u64());
@@ -1088,7 +1257,20 @@ pub fn generate_wavy_poisson_cube_with(o: &WavyPoissonOptions) -> FDMPath {
                                             (if extend_x { min_x - side_overlap } else { min_x },
                                              if extend_x { max_x + side_overlap } else { max_x })
                                         };
-                                        infill_polys.push(Polyline { points: vec![Vec3::new(x0, y, z), Vec3::new(x1, y, z)], radius: line_r });
+                                        if o.enable_span_bracing && !o.wavy_inner_lines && li > 0 {
+                                            let mut braces = intersections_with_y(y);
+                                            let line_flip = o.brace_alternate_parity_between_lines && (produced_line_count % 2 == 1);
+                                            let layer_pair_flip = ((li / 2) & 1) == 1;
+                                            let mut start_present = o.brace_start_present_first;
+                                            if line_flip { start_present = !start_present; }
+                                            if layer_pair_flip { start_present = !start_present; }
+                                            let spans = build_spans_from_braces(x0, x1, braces, start_present, o.brace_on_count, o.brace_off_count);
+                                            let spans = extend_and_filter(spans, x0, x1);
+                                            for (a,b) in spans { infill_polys.push(Polyline { points: vec![Vec3::new(a,y,z), Vec3::new(b,y,z)], radius: line_r }); }
+                                        } else {
+                                            infill_polys.push(Polyline { points: vec![Vec3::new(x0, y, z), Vec3::new(x1, y, z)], radius: line_r });
+                                        }
+                                        produced_line_count += 1;
                                     }
                                 }
                             }
@@ -1134,7 +1316,20 @@ pub fn generate_wavy_poisson_cube_with(o: &WavyPoissonOptions) -> FDMPath {
                                             (if extend_x { min_x - side_overlap } else { min_x },
                                              if extend_x { max_x + side_overlap } else { max_x })
                                         };
-                                        infill_polys.push(Polyline { points: vec![Vec3::new(x0, y, z), Vec3::new(x1, y, z)], radius: line_r });
+                                        if o.enable_span_bracing && !o.wavy_inner_lines && li > 0 {
+                                            let mut braces = intersections_with_y(y);
+                                            let line_flip = o.brace_alternate_parity_between_lines && (produced_line_count % 2 == 1);
+                                            let layer_pair_flip = ((li / 2) & 1) == 1;
+                                            let mut start_present = o.brace_start_present_first;
+                                            if line_flip { start_present = !start_present; }
+                                            if layer_pair_flip { start_present = !start_present; }
+                                            let spans = build_spans_from_braces(x0, x1, braces, start_present, o.brace_on_count, o.brace_off_count);
+                                            let spans = extend_and_filter(spans, x0, x1);
+                                            for (a,b) in spans { infill_polys.push(Polyline { points: vec![Vec3::new(a,y,z), Vec3::new(b,y,z)], radius: line_r }); }
+                                        } else {
+                                            infill_polys.push(Polyline { points: vec![Vec3::new(x0, y, z), Vec3::new(x1, y, z)], radius: line_r });
+                                        }
+                                        produced_line_count += 1;
                                     }
                                 }
                             }
@@ -1189,7 +1384,20 @@ pub fn generate_wavy_poisson_cube_with(o: &WavyPoissonOptions) -> FDMPath {
                                             (if extend_y { min_y - side_overlap } else { min_y },
                                              if extend_y { max_y + side_overlap } else { max_y })
                                         };
-                                        infill_polys.push(Polyline { points: vec![Vec3::new(x, y0, z), Vec3::new(x, y1, z)], radius: line_r });
+                                        if o.enable_span_bracing && !o.wavy_inner_lines && li > 0 {
+                                            let mut braces = intersections_with_x(x);
+                                            let line_flip = o.brace_alternate_parity_between_lines && (produced_line_count % 2 == 1);
+                                            let layer_pair_flip = ((li / 2) & 1) == 1;
+                                            let mut start_present = o.brace_start_present_first;
+                                            if line_flip { start_present = !start_present; }
+                                            if layer_pair_flip { start_present = !start_present; }
+                                            let spans = build_spans_from_braces(y0, y1, braces, start_present, o.brace_on_count, o.brace_off_count);
+                                            let spans = extend_and_filter(spans, y0, y1);
+                                            for (a,b) in spans { infill_polys.push(Polyline { points: vec![Vec3::new(x,a,z), Vec3::new(x,b,z)], radius: line_r }); }
+                                        } else {
+                                            infill_polys.push(Polyline { points: vec![Vec3::new(x, y0, z), Vec3::new(x, y1, z)], radius: line_r });
+                                        }
+                                        produced_line_count += 1;
                                     }
                                     // Next
                                     let mut rng2 = SplitMix64::new(rng.next_u64());
@@ -1239,7 +1447,20 @@ pub fn generate_wavy_poisson_cube_with(o: &WavyPoissonOptions) -> FDMPath {
                                             (if extend_y { min_y - side_overlap } else { min_y },
                                              if extend_y { max_y + side_overlap } else { max_y })
                                         };
-                                        infill_polys.push(Polyline { points: vec![Vec3::new(x, y0, z), Vec3::new(x, y1, z)], radius: line_r });
+                                        if o.enable_span_bracing && !o.wavy_inner_lines && li > 0 {
+                                            let mut braces = intersections_with_x(x);
+                                            let line_flip = o.brace_alternate_parity_between_lines && (produced_line_count % 2 == 1);
+                                            let layer_pair_flip = ((li / 2) & 1) == 1;
+                                            let mut start_present = o.brace_start_present_first;
+                                            if line_flip { start_present = !start_present; }
+                                            if layer_pair_flip { start_present = !start_present; }
+                                            let spans = build_spans_from_braces(y0, y1, braces, start_present, o.brace_on_count, o.brace_off_count);
+                                            let spans = extend_and_filter(spans, y0, y1);
+                                            for (a,b) in spans { infill_polys.push(Polyline { points: vec![Vec3::new(x,a,z), Vec3::new(x,b,z)], radius: line_r }); }
+                                        } else {
+                                            infill_polys.push(Polyline { points: vec![Vec3::new(x, y0, z), Vec3::new(x, y1, z)], radius: line_r });
+                                        }
+                                        produced_line_count += 1;
                                     }
                                 }
                             }
@@ -1283,7 +1504,20 @@ pub fn generate_wavy_poisson_cube_with(o: &WavyPoissonOptions) -> FDMPath {
                                             (if extend_y { min_y - side_overlap } else { min_y },
                                              if extend_y { max_y + side_overlap } else { max_y })
                                         };
-                                        infill_polys.push(Polyline { points: vec![Vec3::new(x, y0, z), Vec3::new(x, y1, z)], radius: line_r });
+                                        if o.enable_span_bracing && !o.wavy_inner_lines && li > 0 {
+                                            let mut braces = intersections_with_x(x);
+                                            let line_flip = o.brace_alternate_parity_between_lines && (produced_line_count % 2 == 1);
+                                            let layer_pair_flip = ((li / 2) & 1) == 1;
+                                            let mut start_present = o.brace_start_present_first;
+                                            if line_flip { start_present = !start_present; }
+                                            if layer_pair_flip { start_present = !start_present; }
+                                            let spans = build_spans_from_braces(y0, y1, braces, start_present, o.brace_on_count, o.brace_off_count);
+                                            let spans = extend_and_filter(spans, y0, y1);
+                                            for (a,b) in spans { infill_polys.push(Polyline { points: vec![Vec3::new(x,a,z), Vec3::new(x,b,z)], radius: line_r }); }
+                                        } else {
+                                            infill_polys.push(Polyline { points: vec![Vec3::new(x, y0, z), Vec3::new(x, y1, z)], radius: line_r });
+                                        }
+                                        produced_line_count += 1;
                                     }
                                 }
                             }
@@ -1405,6 +1639,10 @@ pub fn generate_wavy_poisson_cube_with(o: &WavyPoissonOptions) -> FDMPath {
                 y += spacing;
             }
         }
+
+        // Save current layer supports for next layer's bracing
+        prev_infill_supports = infill_polys.clone();
+        prev_perimeter_supports = side_perimeter_polys.clone();
 
         // ---------- Ordering and in-generator sequencing ----------
         // We build an alternating up/down (snake) order within each category and
